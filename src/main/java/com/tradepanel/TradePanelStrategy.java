@@ -89,7 +89,7 @@ import javafx.scene.input.MouseEvent;
 public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
     /** Versión del Trade Panel (se muestra en los ajustes). Al publicar una versión nueva, subirla aquí. */
-    static final String VERSION = "1.0.7";
+    static final String VERSION = "1.0.8";
 
     private static final String BE_OFFSET     = "beOffset";
     private static final String RISK_EXACT    = "riskExact";

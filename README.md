@@ -34,7 +34,16 @@
 
 ---
 
-## 🆕 What's new in v1.0.3
+## 🆕 What's new in v1.0.8
+
+- 🖱️ **Clicks always go to the chart you are looking at.** MotiveWave keeps the charts of the other tabs loaded, stacked behind the visible one. A chart in a hidden tab could take the click: the order went out at a wrong price ("sell limit below the bid"), or the preview didn't show and nothing seemed to happen until the strategy was removed and added again. Now only the chart under the mouse reacts.
+- 🎯 **Correct click price with other indicators on the chart.** An indicator that draws on the chart in a certain way could shift the price of the click by many points. The panel now reads the chart's real scale.
+- 💾 **Settings per instrument.** Quantity, SL / TP, OCO, Server / Client, BE and trailing are saved for each instrument (NQ, ES, MNQ...). A 40-tick stop on NQ no longer becomes a 40-tick stop on ES after a restart. Exit strategies are shared; the one selected is per instrument. The first time, every instrument starts with the settings you already had.
+- 👥 **Several accounts on the same instrument:** the instrument dropdown lists each one with its account name (`NQZ6 · account`).
+- 🏷️ Every captured click is written to the MotiveWave log with its price, to find any remaining problem.
+
+<details>
+<summary><b>What's new in v1.0.3</b></summary>
 
 Bug fixes for order placement and the daily P/L:
 
@@ -45,6 +54,8 @@ Bug fixes for order placement and the daily P/L:
   - the click was lost if the mouse moved a pixel or two: now up to 6 px is accepted.
 - 📅 **Daily P/L that matches your broker.** With some brokers (Rithmic, for example) MotiveWave stores each fill with a P/L of 0, so the daily P/L still went back to 0 after re-activating. It is now rebuilt from the price and quantity of today's fills, per account and instrument, gross (without commissions). A position opened yesterday and closed today counts today.
 - 🏷️ The MotiveWave log now says why a click was ignored while an order was armed, to find any remaining case.
+
+</details>
 
 <details>
 <summary><b>What's new in v1.0.2</b></summary>
@@ -79,6 +90,8 @@ If you trade with DeepCharts, you already know how to use it. The panel and the 
 
 The language (English by default, or Spanish) and the label options are in the strategy settings.
 
+> ⚠️ **Before trading live, read [Good to know](#-good-to-know-rules-that-come-from-motivewave):** removing the strategy or changing its account cancels your orders, and some exits only work while MotiveWave is open.
+
 ### 🪟 Several charts of the same instrument
 
 Add the Trade Panel to every chart where you want to see and manage your orders, but press **Activate** on **one** of them only.
@@ -98,9 +111,59 @@ Activate the Trade Panel once on a chart of each instrument (for example NQ and 
 - Deactivating one instrument switches the panel to another one that is still active.
 - MotiveWave doesn't let an extension change a chart's instrument. If you change the symbol of a chart where the Trade Panel is active, it keeps trading the previous one and shows a notice: press **Deactivate** and **Activate** to trade the new one.
 
+### 👥 Several accounts
+
+Open one tab per account with a chart of the instrument, and activate the Trade Panel in each one with its account. Each chart trades its own account, shows 🟢, and its orders stay safe when you look at another tab.
+
+- To trade an account, click on its chart: the panel switches to that account. Or pick it in the dropdown (`NQZ6 · account`).
+- The click on a chart always goes to **that chart's account**.
+- Don't close those tabs or remove the Trade Panel from them: that cancels the orders of that account (rule 2 in [Good to know](#-good-to-know-rules-that-come-from-motivewave)).
+- If you also use an MT5 copier, filter it to the account you want to copy, or every account will be copied.
+
 ### 🔁 Copy trading
 
 MotiveWave rejects orders from strategies on *Trade Copier* accounts. Instead, activate the Trade Panel on your **lead account** and copy it to the other accounts with an external copier, such as your broker's or Rithmic's.
+
+## 📌 Good to know: rules that come from MotiveWave
+
+Some things don't depend on the panel: MotiveWave decides them for every strategy. They are easy to miss, so here they are in one place.
+
+**1. One activated Trade Panel = one instrument + one account.**
+To trade an account, the Trade Panel must be **activated** with that account on a chart of that instrument. You need one activated chart for each instrument and account you trade:
+
+| You trade | Activated charts you need |
+|---|---|
+| NQ on 1 account | 1 |
+| NQ on 3 accounts | 3 (one tab per account) |
+| NQ and ES on 3 accounts | 6 |
+
+A Trade Panel that is added but **not activated** cannot send orders to any account. It works as a mirror (🔵) of the first account activated on that instrument, whatever account its settings show.
+
+**2. Removing, deactivating or changing the account cancels the orders.**
+Closing the strategy (the **X**), pressing **Deactivate** or switching it to another account makes MotiveWave cancel **all** the orders of that strategy: entries, stops and targets, in Server and in Client mode. An open position is closed or left without protection, depending on the strategy's *Close on Deactivate* option.
+👉 Leave the charts of your accounts open (they can stay in background tabs) and don't change the account of a chart with orders on it. Before changing it, use **Cancel** or **Flat** first.
+
+**3. MotiveWave must stay open.**
+MotiveWave can't leave a target, an OCO, a break even or a trailing stop at the broker. The panel manages them, so they only work while MotiveWave is running:
+
+| | Server | Client |
+|---|---|---|
+| Stop of an **LMT** or **BID / ASK** entry | Sent to the broker **with** the entry, before it fills | Sent when the entry fills |
+| If MotiveWave freezes, crashes or loses its connection with the entry pending | The position is born with its stop | The entry can fill **without a stop** |
+| Target, OCO, BE, trailing, STP LMT, MIT | Managed by the panel | Managed by the panel |
+
+MKT, STP and STP LMT entries work the same in both modes. **Server** is the safer choice. Its only catch: if you cancel the entry from outside the panel (phone, broker website) while MotiveWave is closed, its stop stays at the broker and could open a position later.
+
+**4. Other MotiveWave rules**
+- After a restart the Trade Panel is still on your charts, but MotiveWave **never activates strategies by itself**: press **Activate** again.
+- An extension can't change a chart's instrument. If you change the symbol of a chart where the Trade Panel is active, it keeps trading the old one: press **Deactivate** and **Activate**.
+- MotiveWave rejects strategy orders on *Trade Copier* accounts (see [Copy trading](#-copy-trading)).
+
+**5. One panel window for everything.**
+There is a single panel. It trades the instrument shown at the top and the account shown in its **Account** field: check them before pressing BUY or SELL. It switches when you click on another chart (unless an order is armed) or when you pick another line in its dropdown.
+
+**6. Settings are per instrument, not per account.**
+Two accounts trading NQ use the same saved NQ settings (each keeps its own changes until MotiveWave restarts). If your accounts have different sizes, check the quantity when you switch.
 
 ## ✨ Features
 
@@ -116,7 +179,7 @@ MotiveWave rejects orders from strategies on *Trade Copier* accounts. Instead, a
 | ⚖️ **Risk sizing** | **Risk** mode: mark the stop and the quantity comes from your risk. The stop then snaps to the price where exactly that amount is at risk (optional). **Averaging** mode: add with a total-risk budget or a % of the locked-in profit. |
 | 🛡️ **Breakeven & trailing** | BE button, auto BE, and a trailing stop with a draggable *Trail. Trigger* line. |
 | 🔗 **Order management** | Link pending orders, turn loose exits into an OCO, Cancel all, Cancel and Flat. |
-| 🔀 **Several instruments** | One panel for all your charts: it follows the chart you click, or pick the instrument in its dropdown. |
+| 🔀 **Several instruments** | One panel for all your charts: it follows the chart you click, or pick the instrument in its dropdown. Settings are saved per instrument. |
 | 📅 **Daily P/L** | Today's realized P/L for the account and instrument, rebuilt from MotiveWave's trade history (gross, without commissions). |
 | 🏷️ **Chart labels** | Entry numbers shared with their SL / TP. Exits at the same price are merged into one line and split again with #N. Optional R multiple and risk in money, %, ticks or points. |
 | 🚨 **Errors on the chart** | Orders not sent and broker rejections appear for a few seconds in a red box. |
@@ -149,7 +212,7 @@ Requirements:
 .\build.ps1 -NoInstall  # only build the jar
 ```
 
-The tests (`test/java/com/tradepanel/EngineTest.java`, 370+ checks) run the order engine against a simulated broker, without MotiveWave.
+The tests (`test/java/com/tradepanel/EngineTest.java`, 400+ checks) run the order engine against a simulated broker, without MotiveWave.
 
 <details>
 <summary><b>Project layout</b></summary>
@@ -160,7 +223,7 @@ The tests (`test/java/com/tradepanel/EngineTest.java`, 370+ checks) run the orde
 | `TradeEngine.java` | Order engine (single thread): entries, OCO exits, exit strategies, BE, trailing, chart lines |
 | `PanelWindow.java` | The floating JavaFX panel and the exit strategy editor |
 | `LineFigure.java` / `LineModel.java` | Order labels on the chart |
-| `Config.java` | Panel values and exit strategies, saved in the user preferences |
+| `Config.java` | Panel values (saved per instrument) and exit strategies (shared), in the user preferences |
 | `T.java` | English / Spanish texts |
 
 </details>
@@ -168,9 +231,7 @@ The tests (`test/java/com/tradepanel/EngineTest.java`, 370+ checks) run the orde
 ## ⚠️ Limitations
 
 - The MotiveWave SDK has no native stop-limit, MIT or server-side OCO orders. STP LMT entries, MIT targets, trailing and the OCO between stop and target are managed by the panel, so MotiveWave must stay open.
-- MotiveWave keeps the Trade Panel on your charts after a restart, but it never activates strategies automatically: press **Activate** again.
-- MotiveWave doesn't let an extension change a chart's instrument: the dropdown switches between the charts where the Trade Panel is active.
-- When the strategy is deactivated or switched to another account, MotiveWave cancels its working orders. The position is closed according to the strategy's *Close on Deactivate* option.
+- Activating, deactivating, accounts and restarts follow MotiveWave's rules: see [Good to know](#-good-to-know-rules-that-come-from-motivewave).
 - Tested offline against a simulated broker. Check it on a simulated account with your broker before trading live.
 
 ## 💬 Community

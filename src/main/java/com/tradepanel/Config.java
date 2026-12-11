@@ -239,85 +239,144 @@ final class Config {
 
     private static Preferences node() { return Preferences.userRoot().node("com/tradepanel/panel"); }
 
+    /**
+     * Activo cuyos ajustes se usan ("" = los generales). Cada activo guarda los suyos: un SL de 40 ticks en
+     * NQ no es lo mismo que en ES, y la cantidad de un micro no es la de un mini. Las estrategias de salida
+     * con nombre son comunes a todos; la elegida, de cada activo.
+     */
+    private volatile String key = "";
+    /** Cambia cada vez que se cargan otros ajustes: el panel lo mira para volver a leerlos. */
+    volatile int generation;
+
+    String key() { return key; }
+
+    /**
+     * Clave de los ajustes de un activo: la raíz del futuro, sin el mes ni el año del contrato, para que
+     * sigan valiendo al pasar al siguiente vencimiento (NQZ6 y NQH7 son "NQ"; MNQZ6 es "MNQ").
+     * Otros símbolos se usan tal cual, sin los caracteres que no admiten las preferencias.
+     */
+    static String instrumentKey(String symbol) {
+        if (symbol == null) return "";
+        String s = symbol.trim().toUpperCase(java.util.Locale.ROOT);
+        java.util.regex.Matcher m = FUTURE.matcher(s);
+        if (m.matches()) s = m.group(1);
+        s = s.replaceAll("[^A-Z0-9._-]", "_");
+        return s.length() > 60 ? s.substring(0, 60) : s;
+    }
+    private static final java.util.regex.Pattern FUTURE = java.util.regex.Pattern.compile("([A-Z0-9]{1,6}?)[FGHJKMNQUVXZ](\\d{1,2})");
+
+    /** Ajustes generales (antes de saber el activo). */
     void load() {
+        try { loadFrom(node(), null); } catch (Exception ignore) { /* sin preferencias: valores por defecto */ }
+    }
+
+    /**
+     * Ajustes de ese activo. Un activo que aún no tiene los suyos empieza con los últimos usados en
+     * cualquiera (así, al actualizar, todos arrancan con lo que ya tenías).
+     */
+    void load(String symbol) {
+        String k = instrumentKey(symbol);
         try {
-            Preferences p = node();
-            try { qtyMode = QtyMode.valueOf(p.get("qtyMode", "QTY")); } catch (RuntimeException e) { qtyMode = QtyMode.QTY; }
-            qty = Math.max(1, p.getInt("qty", qty));
-            tickDiffOn = p.getBoolean("tickDiffOn", tickDiffOn);
-            tickDiff = Math.max(0, p.getInt("tickDiff", tickDiff));
-            oco = p.getBoolean("oco", oco);
-            slOn = p.getBoolean("slOn", slOn);
-            tpOn = p.getBoolean("tpOn", tpOn);
-            slUnit = unit(p.get("slUnit", "TICKS"), false);
-            tpUnit = unit(p.get("tpUnit", "TICKS"), true);
-            slTicks = p.getDouble("slTicks", slTicks);
-            slMoney = p.getDouble("slMoney", slMoney);
-            tpTicks = p.getDouble("tpTicks", tpTicks);
-            tpMoney = p.getDouble("tpMoney", tpMoney);
-            slPoints = p.getDouble("slPoints", slPoints);
-            tpPoints = p.getDouble("tpPoints", tpPoints);
-            tpRR = p.getDouble("tpRR", tpRR);
-            slPct = p.getDouble("slPct", slPct);
-            tpPct = p.getDouble("tpPct", tpPct);
-            avgTotal = p.getDouble("avgTotal", avgTotal);
-            avgPct = p.getDouble("avgPct", avgPct);
-            server = p.getBoolean("server", server);
-            beOn = p.getBoolean("beOn", beOn);
-            beTrigger = p.getInt("beTrigger", beTrigger);
-            beOffset = p.getInt("beOffset", beOffset);
-            trailOn = p.getBoolean("trailOn", trailOn);
-            trailTrigger = p.getInt("trailTrigger", trailTrigger);
-            trailDist = p.getInt("trailDist", trailDist);
-            List<Strategy> l = new ArrayList<>();
-            int n = Math.max(0, Math.min(200, p.getInt("exitCount", 0)));
-            for (int i = 0; i < n; i++) {
-                Strategy s = Strategy.decode(p.get("exit" + i, ""));
-                if (s != null) l.add(s);
-            }
-            strategies = List.copyOf(l);
-            strategy = p.get("exitStrategy", "");
-            if (find(strategy) == null) strategy = "";
-            if (qtyMode != QtyMode.QTY && !riskReady()) qtyMode = QtyMode.QTY;
+            Preferences g = node(), mine = null;
+            if (!k.isEmpty() && g.nodeExists("inst/" + k)) mine = g.node("inst/" + k);
+            loadFrom(g, mine);
         } catch (Exception ignore) { /* sin preferencias: valores por defecto */ }
+        key = k;
     }
 
     void save() {
         try {
-            Preferences p = node();
-            p.put("qtyMode", qtyMode.name());
-            p.putInt("qty", qty);
-            p.putBoolean("tickDiffOn", tickDiffOn);
-            p.putInt("tickDiff", tickDiff);
-            p.putBoolean("oco", oco);
-            p.putBoolean("slOn", slOn);
-            p.putBoolean("tpOn", tpOn);
-            p.put("slUnit", slUnit.name());
-            p.put("tpUnit", tpUnit.name());
-            p.putDouble("slTicks", slTicks);
-            p.putDouble("slMoney", slMoney);
-            p.putDouble("tpTicks", tpTicks);
-            p.putDouble("tpMoney", tpMoney);
-            p.putDouble("slPoints", slPoints);
-            p.putDouble("tpPoints", tpPoints);
-            p.putDouble("tpRR", tpRR);
-            p.putDouble("slPct", slPct);
-            p.putDouble("tpPct", tpPct);
-            p.putDouble("avgTotal", avgTotal);
-            p.putDouble("avgPct", avgPct);
-            p.putBoolean("server", server);
-            p.putBoolean("beOn", beOn);
-            p.putInt("beTrigger", beTrigger);
-            p.putInt("beOffset", beOffset);
-            p.putBoolean("trailOn", trailOn);
-            p.putInt("trailTrigger", trailTrigger);
-            p.putInt("trailDist", trailDist);
-            List<Strategy> l = strategies;
-            int old = p.getInt("exitCount", 0);
-            p.putInt("exitCount", l.size());
-            for (int i = 0; i < l.size(); i++) p.put("exit" + i, l.get(i).encode());
-            for (int i = l.size(); i < old; i++) p.remove("exit" + i);
-            p.put("exitStrategy", strategy);
+            String k = key;
+            Preferences g = node();
+            saveTo(g, k.isEmpty() ? null : g.node("inst/" + k));
         } catch (Exception ignore) { /* no crítico */ }
+    }
+
+    /** Lee los ajustes: las estrategias de salida, de los generales; lo demás, del activo (o de los generales). */
+    void loadFrom(Preferences general, Preferences mine) {
+        List<Strategy> l = new ArrayList<>();
+        int n = Math.max(0, Math.min(200, general.getInt("exitCount", 0)));
+        for (int i = 0; i < n; i++) {
+            Strategy s = Strategy.decode(general.get("exit" + i, ""));
+            if (s != null) l.add(s);
+        }
+        strategies = List.copyOf(l);
+        Preferences p = mine != null ? mine : general;
+        try { qtyMode = QtyMode.valueOf(p.get("qtyMode", "QTY")); } catch (RuntimeException e) { qtyMode = QtyMode.QTY; }
+        qty = Math.max(1, p.getInt("qty", qty));
+        tickDiffOn = p.getBoolean("tickDiffOn", tickDiffOn);
+        tickDiff = Math.max(0, p.getInt("tickDiff", tickDiff));
+        oco = p.getBoolean("oco", oco);
+        slOn = p.getBoolean("slOn", slOn);
+        tpOn = p.getBoolean("tpOn", tpOn);
+        slUnit = unit(p.get("slUnit", "TICKS"), false);
+        tpUnit = unit(p.get("tpUnit", "TICKS"), true);
+        slTicks = p.getDouble("slTicks", slTicks);
+        slMoney = p.getDouble("slMoney", slMoney);
+        tpTicks = p.getDouble("tpTicks", tpTicks);
+        tpMoney = p.getDouble("tpMoney", tpMoney);
+        slPoints = p.getDouble("slPoints", slPoints);
+        tpPoints = p.getDouble("tpPoints", tpPoints);
+        tpRR = p.getDouble("tpRR", tpRR);
+        slPct = p.getDouble("slPct", slPct);
+        tpPct = p.getDouble("tpPct", tpPct);
+        avgTotal = p.getDouble("avgTotal", avgTotal);
+        avgPct = p.getDouble("avgPct", avgPct);
+        server = p.getBoolean("server", server);
+        beOn = p.getBoolean("beOn", beOn);
+        beTrigger = p.getInt("beTrigger", beTrigger);
+        beOffset = p.getInt("beOffset", beOffset);
+        trailOn = p.getBoolean("trailOn", trailOn);
+        trailTrigger = p.getInt("trailTrigger", trailTrigger);
+        trailDist = p.getInt("trailDist", trailDist);
+        strategy = p.get("exitStrategy", "");
+        if (find(strategy) == null) strategy = "";
+        if (qtyMode != QtyMode.QTY && !riskReady()) qtyMode = QtyMode.QTY;
+        generation++;
+    }
+
+    /**
+     * Guarda los ajustes en los del activo y también en los generales (de ahí arranca un activo nuevo).
+     * Las estrategias de salida solo en los generales: son comunes.
+     */
+    void saveTo(Preferences general, Preferences mine) {
+        writeValues(general);
+        if (mine != null) writeValues(mine);
+        List<Strategy> l = strategies;
+        int old = general.getInt("exitCount", 0);
+        general.putInt("exitCount", l.size());
+        for (int i = 0; i < l.size(); i++) general.put("exit" + i, l.get(i).encode());
+        for (int i = l.size(); i < old; i++) general.remove("exit" + i);
+    }
+
+    private void writeValues(Preferences p) {
+        p.put("qtyMode", qtyMode.name());
+        p.putInt("qty", qty);
+        p.putBoolean("tickDiffOn", tickDiffOn);
+        p.putInt("tickDiff", tickDiff);
+        p.putBoolean("oco", oco);
+        p.putBoolean("slOn", slOn);
+        p.putBoolean("tpOn", tpOn);
+        p.put("slUnit", slUnit.name());
+        p.put("tpUnit", tpUnit.name());
+        p.putDouble("slTicks", slTicks);
+        p.putDouble("slMoney", slMoney);
+        p.putDouble("tpTicks", tpTicks);
+        p.putDouble("tpMoney", tpMoney);
+        p.putDouble("slPoints", slPoints);
+        p.putDouble("tpPoints", tpPoints);
+        p.putDouble("tpRR", tpRR);
+        p.putDouble("slPct", slPct);
+        p.putDouble("tpPct", tpPct);
+        p.putDouble("avgTotal", avgTotal);
+        p.putDouble("avgPct", avgPct);
+        p.putBoolean("server", server);
+        p.putBoolean("beOn", beOn);
+        p.putInt("beTrigger", beTrigger);
+        p.putInt("beOffset", beOffset);
+        p.putBoolean("trailOn", trailOn);
+        p.putInt("trailTrigger", trailTrigger);
+        p.putInt("trailDist", trailDist);
+        p.put("exitStrategy", strategy);
     }
 }

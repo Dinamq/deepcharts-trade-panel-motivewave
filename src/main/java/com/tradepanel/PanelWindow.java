@@ -873,8 +873,13 @@ final class PanelWindow {
         name.requestFocus();
     }
 
+    /** Ajustes que muestran los controles (los de cada activo se cargan al activarse en él). */
+    private Config shownCfg;
+    private int shownGen = -1;
+
     /** Vuelca Config en los controles (sin disparar cambios). */
     private void load(Config c) {
+        shownCfg = c; shownGen = c.generation;
         loading = true;
         try {
             boolean risk = c.sizing();
@@ -934,6 +939,7 @@ final class PanelWindow {
     private void refresh() {
         TradeEngine e = engine;
         if (e == null) return;
+        if (e.cfg != shownCfg || e.cfg.generation != shownGen) load(e.cfg);   // ese motor pasó a otro activo
         PanelSnapshot s = e.snapshot();
         if (!s.active && !e.isActive()) {
             // el panel no se queda en un motor inactivo si hay otro activo: pasa a ese (si no, sus botones no harían nada)

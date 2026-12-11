@@ -259,6 +259,8 @@ final class TradeEngine {
         Instrument in = c != null ? c.getInstrument() : null;
         if (in != null) { symbol = String.valueOf(in.getSymbol()); lastPrice = in.getLastPrice(); }
         String sym = in != null ? symbol : null;
+        // cada activo con sus ajustes (cantidad, SL/TP, BE...): se cargan al activarse en él
+        if (persist && sym != null && !Config.instrumentKey(sym).equals(cfg.key())) cfg.load(sym);
         run(() -> {
             // activado otra vez con otro activo: las órdenes del anterior no son de este gráfico
             if (sym != null && boundSymbol != null && !boundSymbol.equals(sym)) {

@@ -64,6 +64,22 @@ public final class EngineTest {
         public double getPnl() { return 0; }
     }
 
+    /** Preferencias en memoria: las pruebas no tocan los ajustes reales del usuario. */
+    static final class MemPrefs extends java.util.prefs.AbstractPreferences {
+        private final java.util.Map<String, String> vals = new java.util.HashMap<>();
+        private final java.util.Map<String, MemPrefs> kids = new java.util.HashMap<>();
+        MemPrefs(MemPrefs parent, String name) { super(parent, name); }
+        @Override protected void putSpi(String k, String v) { vals.put(k, v); }
+        @Override protected String getSpi(String k) { return vals.get(k); }
+        @Override protected void removeSpi(String k) { vals.remove(k); }
+        @Override protected void removeNodeSpi() { }
+        @Override protected String[] keysSpi() { return vals.keySet().toArray(new String[0]); }
+        @Override protected String[] childrenNamesSpi() { return kids.keySet().toArray(new String[0]); }
+        @Override protected java.util.prefs.AbstractPreferences childSpi(String n) { return kids.computeIfAbsent(n, x -> new MemPrefs(this, x)); }
+        @Override protected void syncSpi() { }
+        @Override protected void flushSpi() { }
+    }
+
     private static void test(String name, Runnable r) {
         current = name;
         int before = failed;
@@ -1333,6 +1349,44 @@ public final class EngineTest {
             check("fuera del lienzo, el gráfico más cercano es B",
                 TradePanelStrategy.sharedDepth(barraB, cvB) > TradePanelStrategy.sharedDepth(barraB, cvA));
             eq("nodos sin relación", -1, TradePanelStrategy.sharedDepth(new javafx.scene.layout.Pane(), cvA));
+        });
+
+        test("ajustes por activo: la clave es la raíz del futuro", () -> {
+            eq("NQ diciembre", "NQ", Config.instrumentKey("NQZ6"));
+            eq("NQ otro vencimiento", "NQ", Config.instrumentKey("nqh27"));
+            eq("micro NQ aparte", "MNQ", Config.instrumentKey("MNQZ6"));
+            eq("ES", "ES", Config.instrumentKey("ESH7"));
+            eq("euro FX", "6E", Config.instrumentKey("6EZ6"));
+            eq("oro", "GC", Config.instrumentKey("GCZ6"));
+            eq("divisa con barra", "EUR_USD", Config.instrumentKey("EUR/USD"));
+            eq("acción", "AAPL", Config.instrumentKey("AAPL"));
+            eq("sin símbolo", "", Config.instrumentKey(null));
+        });
+
+        test("ajustes por activo: NQ y ES guardan los suyos; las estrategias de salida son comunes", () -> {
+            MemPrefs g = new MemPrefs(null, "");
+            java.util.prefs.Preferences nq = g.node("inst/NQ"), es = g.node("inst/ES");
+            Config a = new Config();
+            a.qty = 2; a.slTicks = 40; a.server = true;
+            a.saveTo(g, nq);
+            Config b = new Config();
+            b.loadFrom(g, null);                                  // ES aún no tiene los suyos
+            eq("un activo nuevo arranca con los últimos usados", 2, b.qty);
+            b.qty = 5; b.slTicks = 12; b.server = false;
+            b.saveTo(g, es);
+            a.putStrategy("", new Config.Strategy("Escalado", false, false, 0, false, false, 0, 0,
+                List.of(new Config.Step(100, true, 30, Config.StopType.STOP, false, 0, Config.TargetType.LIMIT))));
+            a.saveTo(g, nq);
+            Config n2 = new Config(); n2.loadFrom(g, nq);
+            Config e2 = new Config(); e2.loadFrom(g, es);
+            check("NQ conserva cantidad, SL y Server", n2.qty == 2 && n2.slTicks == 40 && n2.server);
+            check("ES conserva los suyos", e2.qty == 5 && e2.slTicks == 12 && !e2.server);
+            eq("NQ tiene elegida su estrategia de salida", "Escalado", n2.strategy);
+            eq("ES ve la estrategia guardada", 1, e2.strategies.size());
+            eq("pero en ES no está elegida", "", e2.strategy);
+            int gen = e2.generation;
+            e2.loadFrom(g, nq);
+            check("cargar otros ajustes avisa al panel", e2.generation != gen && e2.qty == 2);
         });
 
         test("transformación: se compara con tolerancia de redondeo", () -> {
