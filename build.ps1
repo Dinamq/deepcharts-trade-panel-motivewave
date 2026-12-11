@@ -50,7 +50,8 @@ if (-not $NoTest -and (Test-Path "test")) {
     $tests = Get-ChildItem -Path "test" -Recurse -Filter "*.java" | ForEach-Object { $_.FullName }
     & "$jdk\bin\javac.exe" -encoding UTF-8 -cp "build\classes;$cp" -d "build\test" $tests
     if ($LASTEXITCODE -ne 0) { Write-Host "ERROR compilando las pruebas" -ForegroundColor Red; Exit 1 }
-    & "$jdk\bin\java.exe" -cp "build\test;build\classes;$cp" com.tradepanel.EngineTest
+    # las pruebas crean nodos JavaFX (cargan código nativo): sin este permiso Java avisa por stderr y el script se para
+    & "$jdk\bin\java.exe" "--enable-native-access=ALL-UNNAMED" -cp "build\test;build\classes;$cp" com.tradepanel.EngineTest
     if ($LASTEXITCODE -ne 0) { Write-Host "PRUEBAS FALLIDAS: no se instala" -ForegroundColor Red; Exit 1 }
 }
 

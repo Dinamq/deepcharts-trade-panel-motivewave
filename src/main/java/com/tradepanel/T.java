@@ -176,6 +176,7 @@ final class T {
         M.put("nueva", "new");
         M.put("Estrategia inactiva: pulsa Activate en el gráfico", "Strategy inactive: press Activate on the chart");
         M.put("Colocación cancelada", "Placement cancelled");
+        M.put("Armada: ", "Armed: ");
         M.put("Órdenes pendientes canceladas", "Pending orders cancelled");
         M.put("FLAT: órdenes canceladas y posición cerrada", "FLAT: orders cancelled and position closed");
         M.put("Punto de equilibrio: no hay posición abierta", "Breakeven: no open position");

@@ -935,6 +935,15 @@ final class PanelWindow {
         TradeEngine e = engine;
         if (e == null) return;
         PanelSnapshot s = e.snapshot();
+        if (!s.active && !e.isActive()) {
+            // el panel no se queda en un motor inactivo si hay otro activo: pasa a ese (si no, sus botones no harían nada)
+            for (TradeEngine o : TradePanelStrategy.activeEngines()) {
+                if (o == e) continue;
+                bind(o);
+                if (stage.isShowing()) shownEngine = o;
+                return;
+            }
+        }
         lblSymbol.setText(s.symbol);
         // sin estrategia activa los botones no hacen nada: se avisa en la barra de título
         lblInactive.setVisible(!s.active); lblInactive.setManaged(!s.active);

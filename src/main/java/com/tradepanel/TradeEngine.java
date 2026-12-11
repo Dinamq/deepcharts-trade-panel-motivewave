@@ -47,6 +47,8 @@ final class TradeEngine {
     interface Host {
         void redraw();
         void log(String msg);
+        /** Se acaba de armar una colocación (botón LMT/STP…, o SL/TP de una etiqueta). */
+        default void armed() { }
     }
 
     enum Kind {
@@ -328,6 +330,9 @@ final class TradeEngine {
 
     synchronized void dispose() {
         if (ownExec != null) { ownExec.shutdownNow(); ownExec = null; }
+        // shutdownNow descarta lo que estaba en cola: sus marcas de "ya encolado" no pueden quedarse puestas
+        hoverQueued.set(false);
+        tickQueued.set(false);
     }
 
     private synchronized Executor executor() {
@@ -344,14 +349,16 @@ final class TradeEngine {
 
     private void run(Runnable r) { submit(r, true); }
 
-    private void submit(Runnable r, boolean forcePublish) {
+    /** Encola la tarea en el hilo del motor; false si no se pudo (motor cerrándose). */
+    private boolean submit(Runnable r, boolean forcePublish) {
         try {
             executor().execute(() -> {
                 try { r.run(); }
                 catch (Throwable t) { setStatus("Error: " + t); }
                 if (forcePublish || dirty || System.currentTimeMillis() - lastPublishMs >= 200) publish();
             });
-        } catch (RuntimeException rejected) { /* motor cerrándose */ }
+            return true;
+        } catch (RuntimeException rejected) { return false; /* motor cerrándose */ }
     }
 
     // ------------------------------------------------------------------
@@ -581,14 +588,15 @@ final class TradeEngine {
     void hover(float price) {
         hoverRaw = price;
         if (!armedFlag) return;
-        if (hoverQueued.compareAndSet(false, true)) {
-            run(() -> {
+        // una sola tarea en cola lee el último precio; si no se pudo encolar, la marca no se queda puesta
+        // (si se quedara, la vista previa no volvería a seguir al ratón en este motor)
+        if (hoverQueued.compareAndSet(false, true) && !submit(() -> {
                 hoverQueued.set(false);
                 OrderContext c = ctx;
                 float raw = hoverRaw;
                 hover = (c == null || Float.isNaN(raw)) ? null : (float) c.getInstrument().round(raw);
-            });
-        }
+            }, true))
+            hoverQueued.set(false);
     }
 
     /** Botón de una etiqueta del gráfico: SL, TP, TS o X. */
@@ -847,14 +855,14 @@ final class TradeEngine {
     void tick(float price) {
         lastPrice = price;
         if (ctx == null) return;
-        if (tickQueued.compareAndSet(false, true)) {
-            submit(() -> {
+        // igual que la vista previa: si la marca se quedara puesta, el motor dejaría de gestionar OCO, BE y trailing
+        if (tickQueued.compareAndSet(false, true) && !submit(() -> {
                 tickQueued.set(false);
                 OrderContext c = ctx; if (c == null) return;
                 checkSynths(c);
                 manage(c);
-            }, false);
-        }
+            }, false))
+            tickQueued.set(false);
     }
 
     // ------------------------------------------------------------------
@@ -2553,6 +2561,7 @@ final class TradeEngine {
             Host h = host; if (h != null) h.log("publish: " + t);
         }
         lines = List.copyOf(out);
+        boolean wasArmed = armedFlag;
         armedFlag = (a != null || pick != null) && c != null;
         int sq = -1;
         Config.Strategy rs = cfg.oco && !cfg.sizing() ? cfg.multi() : null;
@@ -2561,6 +2570,10 @@ final class TradeEngine {
         banner = armedText(a);
         snap = buildSnapshot(c, a);
         Host h = host;
+        if (h != null && armedFlag && !wasArmed) {
+            // queda en el log (para ver cuánto tarda en colocarse o cancelarse) y la estrategia vigila que llegue el ratón
+            try { h.log(T.t("Armada: ") + banner); h.armed(); } catch (Throwable ignore) { }
+        }
         if (h != null) { try { h.redraw(); } catch (Throwable ignore) { } }
         for (Host v : viewers) { try { v.redraw(); } catch (Throwable ignore) { } }
     }

@@ -1294,6 +1294,79 @@ public final class EngineTest {
             check("sin stops no hay riesgo ni R", !f.line("POS").money.contains("R") && !f.line("POS").money.contains("riesgo"));
         });
 
+        test("armar una colocación avisa a la estrategia una sola vez y queda en el log", () -> {
+            SimBroker sim = new SimBroker(0.25, 2.0, 100f);
+            TradeEngine eng = new TradeEngine(Runnable::run);
+            sim.engine = eng;
+            int[] armed = {0};
+            List<String> logs = new ArrayList<>();
+            eng.bind(sim.ctx, new TradeEngine.Host() {
+                @Override public void redraw() { }
+                @Override public void log(String msg) { logs.add(msg); }
+                @Override public void armed() { armed[0]++; }
+            }, sim);
+            eng.arm(true, TradeEngine.Kind.LIMIT);
+            eq("aviso al armar", 1, armed[0]);
+            check("queda en el log: " + logs, logs.stream().anyMatch(l -> l.startsWith(T.t("Armada: "))));
+            eng.hover(99.5f);
+            eng.hover(99f);
+            eq("mover el ratón no vuelve a avisar", 1, armed[0]);
+            eng.disarm();
+            eng.arm(false, TradeEngine.Kind.STOP);
+            eq("otra colocación, otro aviso", 2, armed[0]);
+        });
+
+        test("pestañas: el ratón es del gráfico que se ve, no del de una pestaña oculta en el mismo sitio", () -> {
+            // como en MotiveWave: cada gráfico en su CanvasPane, las pestañas apiladas y todas "visibles"
+            javafx.scene.canvas.Canvas cvA = new javafx.scene.canvas.Canvas(100, 100), cvB = new javafx.scene.canvas.Canvas(100, 100);
+            javafx.scene.canvas.Canvas capaB = new javafx.scene.canvas.Canvas(100, 100);
+            javafx.scene.layout.Pane paneA = new javafx.scene.layout.Pane(cvA), paneB = new javafx.scene.layout.Pane(cvB, capaB);
+            javafx.scene.layout.BorderPane tabA = new javafx.scene.layout.BorderPane(paneA), tabB = new javafx.scene.layout.BorderPane(paneB);
+            javafx.scene.layout.StackPane tabs = new javafx.scene.layout.StackPane(tabA, tabB);
+            new javafx.scene.layout.BorderPane(tabs);
+            javafx.scene.layout.Pane barraB = new javafx.scene.layout.Pane();
+            tabB.setTop(barraB);
+            check("sobre el lienzo de B: el gráfico es B", TradePanelStrategy.chartPaneOf(cvB) == paneB);
+            check("sobre otra capa del gráfico B: sigue siendo B", TradePanelStrategy.chartPaneOf(capaB) == paneB);
+            check("el lienzo de la pestaña oculta A no cuenta", cvA.getParent() != TradePanelStrategy.chartPaneOf(cvB));
+            check("sobre la barra de B no hay gráfico", TradePanelStrategy.chartPaneOf(barraB) == null);
+            check("fuera del lienzo, el gráfico más cercano es B",
+                TradePanelStrategy.sharedDepth(barraB, cvB) > TradePanelStrategy.sharedDepth(barraB, cvA));
+            eq("nodos sin relación", -1, TradePanelStrategy.sharedDepth(new javafx.scene.layout.Pane(), cvA));
+        });
+
+        test("transformación: se compara con tolerancia de redondeo", () -> {
+            java.awt.geom.AffineTransform a = java.awt.geom.AffineTransform.getTranslateInstance(0, 40);
+            check("misma transformación", TradePanelStrategy.sameTransform(a, new java.awt.geom.AffineTransform(a)));
+            check("una centésima no cuenta", TradePanelStrategy.sameTransform(a, java.awt.geom.AffineTransform.getTranslateInstance(0.005, 40)));
+            check("desfasada", !TradePanelStrategy.sameTransform(a, java.awt.geom.AffineTransform.getTranslateInstance(0, 300)));
+        });
+
+        test("vista previa: si una tarea del motor se pierde, el ratón sigue moviendo la vista previa", () -> {
+            SimBroker sim = new SimBroker(0.25, 2.0, 100f);
+            boolean[] reject = {false};
+            // ejecutor que rechaza una tarea (como al cerrar el motor): antes la marca de "ya encolado" se quedaba puesta
+            TradeEngine eng = new TradeEngine(r -> {
+                if (reject[0]) { reject[0] = false; throw new java.util.concurrent.RejectedExecutionException(); }
+                r.run();
+            });
+            sim.engine = eng;
+            eng.bind(sim.ctx, new TradeEngine.Host() { public void redraw() { } public void log(String m) { } }, sim);
+            eng.arm(true, TradeEngine.Kind.LIMIT);
+            reject[0] = true;
+            eng.hover(99f);                                     // esta se pierde
+            eng.hover(98f);
+            LineModel pe = null;
+            for (LineModel m : eng.lines()) if (m.id.equals("PE")) pe = m;
+            check("hay vista previa tras la tarea perdida", pe != null);
+            if (pe != null) near("y sigue al ratón", 98f, pe.price);
+            eng.dispose();
+            eng.hover(97f);
+            pe = null;
+            for (LineModel m : eng.lines()) if (m.id.equals("PE")) pe = m;
+            check("y tras cerrar y reabrir el ejecutor", pe != null && Math.abs(pe.price - 97f) < 1e-3);
+        });
+
         test("cambio de activo: reactivado con otro activo, el motor no arrastra las órdenes del anterior", () -> {
             Env e = new Env(100f);
             e.eng.cfg.qty = 1; e.eng.cfg.oco = true; e.eng.cfg.slOn = true; e.eng.cfg.slTicks = 20; e.eng.cfg.tpOn = false;

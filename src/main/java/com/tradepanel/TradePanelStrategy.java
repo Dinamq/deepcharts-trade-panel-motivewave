@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -88,7 +89,7 @@ import javafx.scene.input.MouseEvent;
 public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
     /** Versión del Trade Panel (se muestra en los ajustes). Al publicar una versión nueva, subirla aquí. */
-    static final String VERSION = "1.0.3";
+    static final String VERSION = "1.0.7";
 
     private static final String BE_OFFSET     = "beOffset";
     private static final String RISK_EXACT    = "riskExact";
@@ -114,8 +115,20 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     // ---- captura propia del ratón (para que otro indicador que tape el gráfico no se quede con el clic) ----
     /** Estrategias activas: el filtro de ratón de las ventanas las consulta mientras se coloca una orden. */
     private static final Set<TradePanelStrategy> LIVE = new CopyOnWriteArraySet<>();
-    private volatile Canvas chartCanvas;        // canvas JavaFX donde MotiveWave pinta este gráfico
-    private volatile AffineTransform chartTx;   // coordenadas del gráfico -> píxeles del canvas (las del Graphics2D al dibujar)
+    /** Todas las instancias que están en un gráfico, activadas o no: al activar uno, sus espejos se conectan ya. */
+    private static final Set<TradePanelStrategy> ALL =
+        java.util.Collections.synchronizedSet(java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
+
+    /**
+     * Dónde y cómo se pintó este gráfico la última vez: canvas JavaFX, transformación del Graphics2D (coordenadas
+     * del gráfico -> píxeles del canvas) y el DrawContext de ESE mismo dibujo. Van juntos para que un clic no
+     * mezcle el canvas de un dibujo con la escala de precios de otro.
+     */
+    private static final class View {
+        final Canvas cv; final AffineTransform tx; final DrawContext dc; final long at;
+        View(Canvas cv, AffineTransform tx, DrawContext dc) { this.cv = cv; this.tx = tx; this.dc = dc; this.at = System.currentTimeMillis(); }
+    }
+    private volatile View view;
     private boolean capturing;                  // pulsación en curso que es nuestra (solo hilo JavaFX)
     private boolean clickPending;               // soltada nuestra: su MOUSE_CLICKED también es nuestro
     static volatile long lastCancelMs;          // clic derecho que canceló una colocación: su menú contextual no sale
@@ -273,6 +286,21 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         PanelWindow.watchEsc(e);
         LIVE.add(this);
         PanelWindow.show(e, getSettings().getBoolean(ON_TOP, false));
+        connectMirrors(ks);
+    }
+
+    /**
+     * Los otros gráficos de este activo pasan a ser espejos ya, sin esperar a que se repinten: antes, hasta su
+     * primer repintado no recibían la orden armada (ni la vista previa ni el clic) y parecía que no hacía nada.
+     */
+    private void connectMirrors(Set<String> ks) {
+        List<TradePanelStrategy> all;
+        synchronized (ALL) { all = new ArrayList<>(ALL); }
+        for (TradePanelStrategy s : all) {
+            if (s == this || java.util.Collections.disjoint(s.chartKeys, ks)) continue;
+            if (s.engine.isActive() && s.engine.ownedBy(s)) continue;       // ese gráfico opera por su cuenta
+            try { s.redraw(); } catch (RuntimeException ignore) { }          // su eng() lo conecta como espejo
+        }
     }
 
     @Override
@@ -296,6 +324,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     public void destroy() {
         stopTicks();
         LIVE.remove(this);
+        ALL.remove(this);
         detach();
         TradeEngine e = engine;
         if (e.ownedBy(this)) {
@@ -365,6 +394,9 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     static List<TradeEngine> activeEngines() {
         java.util.LinkedHashSet<TradeEngine> set = new java.util.LinkedHashSet<>();
         for (TradeEngine e : ENGINES.values()) if (e.isActive()) set.add(e);
+        // el mismo activo en otra cuenta no está en ENGINES (sus símbolos ya los tiene el primero que se activó):
+        // sin esto el desplegable no lo ofrecía y el panel no pasaba a él al apagarse el otro
+        for (TradePanelStrategy s : LIVE) { TradeEngine e = s.engine; if (e.isActive() && e.ownedBy(s)) set.add(e); }
         List<TradeEngine> out = new java.util.ArrayList<>(set);
         out.sort(java.util.Comparator.comparing(TradeEngine::symbol));
         return out;
@@ -484,6 +516,76 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     @Override
     public void log(String msg) { info("[TradePanel] " + msg); }
 
+    /** Segundos tras armar sin que la vista previa haya recibido el ratón para anotar el diagnóstico. */
+    private static final long ARM_CHECK_MS = 4000;
+
+    /**
+     * Se ha armado una colocación en el motor de este gráfico: se vigila que el ratón llegue a algún gráfico
+     * suyo. Si en unos segundos no ha llegado (ni por MotiveWave ni por la captura propia), se anota en el log
+     * el estado de cada gráfico para saber por qué no sale nada en él.
+     */
+    @Override
+    public void armed() {
+        TradeEngine e = engine;
+        long at = System.currentTimeMillis();
+        for (TradePanelStrategy s : LIVE) {
+            if (s.eng() != e) continue;
+            s.fxMoves = 0; s.fxInside = 0; s.nativeHovers = 0; s.mapLogged = false;
+            s.fxBad = false; s.fxMiss = 0;          // cada colocación vuelve a comprobar el mapeo (una falsa alarma no dura)
+        }
+        try { TIMER.schedule(() -> checkArmed(e, at), ARM_CHECK_MS, TimeUnit.MILLISECONDS); } catch (RuntimeException ignore) { }
+    }
+
+    private void checkArmed(TradeEngine e, long armedAt) {
+        if (!e.isArmed() || !e.isActive()) return;                       // ya se colocó o se canceló
+        List<TradePanelStrategy> mine = new ArrayList<>();
+        for (TradePanelStrategy s : LIVE) if (s.eng() == e) mine.add(s);
+        for (TradePanelStrategy s : mine) if (s.hoverSentMs >= armedAt) return;   // el ratón llega: todo bien
+        // el estado de los canvas se lee en el hilo de JavaFX
+        onFx(() -> {
+            StringBuilder sb = new StringBuilder("armada hace " + (System.currentTimeMillis() - armedAt) / 1000
+                + " s y el ratón aún no ha llegado a ningún gráfico de " + e.symbol() + " · panel en " + panelInfo());
+            if (mine.isEmpty()) sb.append(" · ningún gráfico conectado a este motor");
+            for (TradePanelStrategy s : mine) sb.append(" | ").append(s.diag(e));
+            Set<String> ek = new HashSet<>();                              // símbolos del motor (gráfico y órdenes: NQ y MNQ)
+            ENGINES.forEach((k, v) -> { if (v == e) ek.add(k); });
+            int others = 0;
+            synchronized (ALL) { for (TradePanelStrategy s : ALL) if (!mine.contains(s) && !java.util.Collections.disjoint(s.chartKeys, ek)) others++; }
+            if (others > 0) sb.append(" | ").append(others).append(" gráfico(s) del activo sin conectar");
+            try { info("[TradePanel] " + sb); } catch (Throwable ignore) { }
+        });
+    }
+
+    private static void onFx(Runnable r) {
+        try {
+            if (javafx.application.Platform.isFxApplicationThread()) r.run();
+            else javafx.application.Platform.runLater(r);
+        } catch (IllegalStateException toolkitNotRunning) { /* sin JavaFX no hay nada que mirar */ }
+    }
+
+    private static String panelInfo() {
+        TradeEngine p = PanelWindow.shown();
+        return p == null ? "oculto" : p.symbol() + (p.isActive() ? "" : " (inactivo)");
+    }
+
+    /** Estado de la captura de este gráfico, para el log (hilo JavaFX). */
+    private String diag(TradeEngine e) {
+        View v = view;
+        String cv;
+        if (v == null) cv = "sin canvas (no se ha dibujado)";
+        else if (v.cv.getScene() == null) cv = "canvas fuera de la ventana";
+        else {
+            javafx.stage.Window w = v.cv.getScene().getWindow();
+            cv = !shownOn(v.cv, v.cv.getScene()) ? "canvas oculto (otra pestaña o ventana cerrada)"
+                : "canvas visible" + (w != null && w.isFocused() ? " con foco" : "");
+            cv += " · dibujado hace " + (System.currentTimeMillis() - v.at) / 1000 + " s · área " + bounds(v.dc);
+        }
+        return "instancia " + Integer.toHexString(System.identityHashCode(this)) + " " + chartKeys
+            + (engine == e ? " (opera)" : " (espejo)") + ": " + cv
+            + " · ratón captura " + fxMoves + " (en el área " + fxInside + ") · ratón MotiveWave " + nativeHovers
+            + (fxBad ? " · captura descartada" : "");
+    }
+
     // ------------------------------------------------------------------
     //  figuras
     // ------------------------------------------------------------------
@@ -495,6 +597,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
             if (!ks.isEmpty()) {
                 if (!ks.equals(chartKeys)) trace("gráfico con símbolos " + ks);
                 chartKeys = ks;
+                ALL.add(this);
                 TradeEngine e = engine;
                 if (e.isActive() && e.ownedBy(this)) {
                     Set<String> was = activeChartKeys;
@@ -579,7 +682,10 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     // ------------------------------------------------------------------
 
     @Override
-    public boolean onClick(Point p, int flags) {
+    public boolean onClick(Point p, int flags) { return clickAt(p, flags, lastDraw); }
+
+    /** Clic en ese punto del gráfico, con la escala de precios de ese DrawContext. */
+    private boolean clickAt(Point p, int flags, DrawContext dc) {
         ownState();
         if (hud.onPill(p)) { togglePanel(); return false; }
         TradeEngine e = eng();
@@ -595,7 +701,6 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
             if (!exit || System.currentTimeMillis() - lastBtnGripMs > 500) e.lineButton(f.id(), b);
             return false;
         }
-        DrawContext dc = lastDraw;
         if (dc == null || !e.isActive()) return true;
         boolean shift = (flags & SHIFT_DOWN) != 0, ctrl = (flags & CTRL_DOWN) != 0, alt = (flags & ALT_DOWN) != 0;
         if (!e.wantsClick(shift, ctrl)) return true;
@@ -622,11 +727,87 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         return true;
     }
 
+    /** Ratón sobre el gráfico, entregado por MotiveWave (sus coordenadas son las buenas). */
     @Override
     public void onHover(Point2D loc, int flags, DrawContext dc) {
         if (dc != null) lastDraw = dc;
         TradeEngine e = eng();
-        if (dc != null && loc != null && e.isArmed() && e.isActive()) e.hover(snapPlacing(dc, (float) dc.translate2Value(loc.getY())));
+        if (dc == null || loc == null || !e.isArmed() || !e.isActive()) return;
+        nativeHovers++;
+        nativeX = loc.getX(); nativeY = loc.getY();
+        nativeHoverMs = System.currentTimeMillis();
+        checkMapping(loc);
+        hoverAt(loc, dc, e);
+    }
+
+    /** La vista previa sigue al ratón: precio de ese punto con la escala de ese DrawContext. */
+    private void hoverAt(Point2D p, DrawContext dc, TradeEngine e) {
+        hoverSentMs = System.currentTimeMillis();
+        e.hover(snapPlacing(dc, (float) dc.translate2Value(p.getY())));
+    }
+
+    /**
+     * Compara el punto que da MotiveWave con el que calculó nuestra captura para ese mismo movimiento (el filtro
+     * de la ventana lo ve justo antes). Si no coinciden varias veces seguidas, nuestra captura no se usa (los
+     * clics y la vista previa los entrega MotiveWave) y queda anotado en el log: un clic con el mapeo mal
+     * pondría la orden en otro precio.
+     */
+    private void checkMapping(Point2D loc) {
+        long now = System.currentTimeMillis();
+        if (now - fxLastMs > FX_MATCH_MS || Double.isNaN(fxLastY)) return;   // la captura no vio este movimiento: nada que comparar
+        // MotiveWave puede entregar el movimiento con retraso (con el programa cargado, cientos de ms): vale
+        // cualquiera de los últimos mapeados. Antes la ventana era de 60-150 ms y con retraso no se comparaba nada.
+        double d = Double.MAX_VALUE;
+        for (int i = 0; i < FX_HIST; i++) {
+            if (now - fxHistMs[i] > FX_MATCH_MS) continue;
+            d = Math.min(d, Math.max(Math.abs(loc.getY() - fxHistY[i]), Math.abs(loc.getX() - fxHistX[i])));
+        }
+        if (d <= 4) { fxMiss = 0; return; }
+        if (++fxMiss < 3 || fxBad) return;
+        fxBad = true;
+        if (mapLogged) return;
+        mapLogged = true;
+        View v = view;
+        trace("captura del ratón descartada: no coincide con MotiveWave (" + Math.round(d) + " px; MotiveWave "
+            + Math.round(loc.getX()) + "," + Math.round(loc.getY()) + " · captura " + Math.round(fxLastX) + "," + Math.round(fxLastY)
+            + (v == null ? "" : " · transformación " + v.tx + " · área " + bounds(v.dc)) + "): los clics los entrega MotiveWave");
+    }
+
+    private static final int FX_HIST = 32;
+    /** Retraso máximo con el que se empareja un movimiento de MotiveWave con uno de la captura. */
+    private static final long FX_MATCH_MS = 1000;
+    /** Mientras MotiveWave entrega el ratón, la vista previa la mueve él (sus coordenadas son las buenas). */
+    private static final long NATIVE_FRESH_MS = 300;
+    private volatile long nativeHoverMs;                          // último movimiento entregado por MotiveWave
+    private volatile double nativeX = Double.NaN, nativeY = Double.NaN;
+
+    /**
+     * Una línea en el log por cada clic que coloca la captura propia: dónde cayó, a qué precio y dónde veía
+     * MotiveWave el ratón. Si una orden sale en otro precio, el log dice si fue el mapeo y por cuánto.
+     */
+    private void traceClick(Point at, View pv) {
+        try {
+            long ago = System.currentTimeMillis() - nativeHoverMs;
+            String mw = ago > 2000 || Double.isNaN(nativeY) ? "MotiveWave no entrega el ratón a este gráfico"
+                : "MotiveWave ve el ratón en " + Math.round(nativeX) + "," + Math.round(nativeY) + " hace " + ago + " ms";
+            trace("clic capturado en " + at.x + "," + at.y + " → " + String.format(Locale.ROOT, "%.2f", pv.dc.translate2Value(at.y))
+                + " · área " + bounds(pv.dc) + " · " + mw);
+        } catch (RuntimeException ignore) { }
+    }
+    private final double[] fxHistX = new double[FX_HIST], fxHistY = new double[FX_HIST];
+    private final long[] fxHistMs = new long[FX_HIST];
+    private int fxHistAt;
+
+    /** Anota un movimiento mapeado por la captura (para compararlo con el que entrega MotiveWave). */
+    private void noteFxMove(Point2D p) {
+        fxLastX = p.getX(); fxLastY = p.getY(); fxLastMs = System.currentTimeMillis();
+        int i = fxHistAt = (fxHistAt + 1) % FX_HIST;
+        fxHistX[i] = fxLastX; fxHistY[i] = fxLastY; fxHistMs[i] = fxLastMs;
+    }
+
+    private static String bounds(DrawContext dc) {
+        Rectangle b = dc == null ? null : dc.getBounds();
+        return b == null ? "?" : b.x + "," + b.y + " " + b.width + "x" + b.height;
     }
 
     @Override
@@ -774,12 +955,27 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     //  panel
     // ------------------------------------------------------------------
 
-    private void showPanel() { PanelWindow.show(eng(), getSettings().getBoolean(ON_TOP, false)); }
+    private void showPanel() { PanelWindow.show(panelEngine(), getSettings().getBoolean(ON_TOP, false)); }
 
     private void togglePanel() {
-        TradeEngine e = eng();
+        TradeEngine e = panelEngine();
         if (PanelWindow.isShowing(e)) PanelWindow.hide(e);
-        else showPanel();
+        else PanelWindow.show(e, getSettings().getBoolean(ON_TOP, false));
+    }
+
+    /**
+     * Motor que abre el panel desde este gráfico: el suyo (o el del gráfico que opera este activo). Si en este
+     * gráfico no hay nada activo, el que ya se ve o el de otro activo que sí lo esté. Antes, el botón DEEPCHARTS
+     * de un gráfico sin activar (p. ej. el del ES) dejaba el panel en un motor inactivo: sus botones no hacían
+     * nada en el gráfico y el panel pedía pulsar Activate aunque la estrategia siguiera activa en el del NQ.
+     */
+    private TradeEngine panelEngine() {
+        TradeEngine e = eng();
+        if (e.isActive()) return e;
+        TradeEngine shown = PanelWindow.shown();
+        if (shown != null && shown.isActive()) return shown;
+        List<TradeEngine> act = activeEngines();
+        return act.isEmpty() ? e : act.get(0);
     }
 
     // ------------------------------------------------------------------
@@ -810,7 +1006,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
         @Override public void draw(Graphics2D gc, DrawContext dc) {
             lastDraw = dc;
-            noteCanvas(gc);
+            noteCanvas(gc, dc);
             TradeEngine e = eng();
             boolean on = e.isActive();
             Rectangle r = pill, b = dc.getBounds();
@@ -867,15 +1063,36 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
      * GraphicsContext (sin depender de nombres internos de MotiveWave). Si algo no encaja, no se anota
      * nada y el panel funciona como antes (clic a través de MotiveWave).
      */
-    private void noteCanvas(Graphics2D g) {
+    private void noteCanvas(Graphics2D g, DrawContext dc) {
         try {
-            AffineTransform t = g.getTransform();
-            Canvas cv = canvasOf(g);
-            if (t != null && cv != null) { chartTx = new AffineTransform(t); chartCanvas = cv; }
+            AffineTransform cached = g.getTransform();     // además deja este Graphics2D como el activo del lienzo
+            GraphicsContext gx = gcOf(g);
+            Canvas cv = gx == null ? null : gx.getCanvas();
+            if (cached == null || cv == null || dc == null) return;
+            AffineTransform t = canvasTransform(gx);
+            if (!sameTransform(t, cached)) {
+                // El Graphics2D de MotiveWave guarda la transformación en caché y la comparten todos los indicadores
+                // del gráfico: si uno dibuja directamente sobre él (sin create()/dispose()), esa caché puede quedarse
+                // con la de otro momento y el ratón caería en otro precio. Manda la del lienzo, que es con la que se
+                // pinta de verdad; se corrige también la caché para que nuestras figuras salgan en su sitio.
+                if (!txWarned) {
+                    txWarned = true;
+                    trace("la transformación guardada por MotiveWave (" + cached + ") no coincide con la del lienzo (" + t
+                        + "): otro indicador del gráfico dibuja sin create(); se usa la del lienzo");
+                }
+                g.setTransform(t);
+            }
+            View old = view;
+            // un dibujo en otro canvas o con otra transformación: la comprobación del mapeo empieza de cero
+            if (old == null || old.cv != cv || !old.tx.equals(t)) fxBad = false;
+            view = new View(cv, new AffineTransform(t), dc);
         } catch (Throwable ignore) { }
     }
 
-    private static Canvas canvasOf(Graphics2D g) throws IllegalAccessException {
+    private volatile boolean txWarned;          // el desfase de la transformación ya se anotó en el log
+
+    /** El GraphicsContext JavaFX sobre el que pinta ese Graphics2D (se localiza por el tipo del campo). */
+    static GraphicsContext gcOf(Graphics2D g) throws IllegalAccessException {
         Class<?> k0 = g.getClass();
         Field f = GC_FIELD.get(k0);
         if (f == null) {
@@ -885,8 +1102,21 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
             if (f == null) return null;
             GC_FIELD.put(k0, f);
         }
-        GraphicsContext gc = (GraphicsContext) f.get(g);
-        return gc == null ? null : gc.getCanvas();
+        return (GraphicsContext) f.get(g);
+    }
+
+    /** La transformación que tiene ahora el lienzo (gráfico -> píxeles del canvas). */
+    static AffineTransform canvasTransform(GraphicsContext gx) {
+        javafx.scene.transform.Affine a = gx.getTransform();
+        return new AffineTransform(a.getMxx(), a.getMyx(), a.getMxy(), a.getMyy(), a.getTx(), a.getTy());
+    }
+
+    /** Iguales salvo redondeo (menos de una centésima de píxel). */
+    static boolean sameTransform(AffineTransform a, AffineTransform b) {
+        double[] x = new double[6], y = new double[6];
+        a.getMatrix(x); b.getMatrix(y);
+        for (int i = 0; i < 6; i++) if (Math.abs(x[i] - y[i]) > 0.01) return false;
+        return true;
     }
 
     /**
@@ -895,8 +1125,19 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
      * esté por encima. Devuelve true si el evento se consume.
      */
     static boolean fxMouse(MouseEvent ev) {
-        if (ev.getEventType() == MouseEvent.MOUSE_PRESSED) follow(ev);
-        for (TradePanelStrategy s : LIVE) {
+        EventType<? extends MouseEvent> t = ev.getEventType();
+        // una pulsación que ya es nuestra: su arrastre, soltar y clic van al gráfico donde empezó
+        if (t == MouseEvent.MOUSE_DRAGGED || t == MouseEvent.MOUSE_RELEASED || t == MouseEvent.MOUSE_CLICKED) {
+            for (TradePanelStrategy s : LIVE) {
+                if (!s.capturing && !s.clickPending) continue;
+                Boolean r = s.fxMouseOne(ev);
+                if (r != null) return r;
+            }
+        }
+        // si no, solo el gráfico que de verdad está bajo el ratón
+        List<TradePanelStrategy> under = chartsUnderMouse(ev);
+        if (t == MouseEvent.MOUSE_PRESSED) follow(under);
+        for (TradePanelStrategy s : under) {
             Boolean r = s.fxMouseOne(ev);
             if (r != null) return r;
         }
@@ -904,35 +1145,92 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     }
 
     /**
+     * Las instancias cuyo gráfico está de verdad bajo el ratón. MotiveWave deja en la escena, "visibles" y en
+     * el mismo sitio, los gráficos de las pestañas que no se ven. Antes la primera instancia de la lista se
+     * quedaba con el ratón aunque su gráfico fuera el de una pestaña oculta. El precio salía con la escala de
+     * ese otro gráfico: órdenes rechazadas ("sell limit below the bid") y vista previa fuera de sitio. Pasaba
+     * sobre todo después de quitar y volver a añadir la estrategia, porque la nueva queda la última de la lista.
+     * Se mira qué nodo tiene JavaFX bajo el ratón y en qué panel de gráfico (el que contiene el lienzo) está.
+     */
+    static List<TradePanelStrategy> chartsUnderMouse(MouseEvent ev) {
+        javafx.scene.Scene sc = sceneOf(ev);
+        javafx.scene.Node picked = pickedNode(ev);
+        javafx.scene.Node pane = chartPaneOf(picked);
+        List<TradePanelStrategy> out = new ArrayList<>();
+        int best = -1;
+        for (TradePanelStrategy s : LIVE) {
+            View v = s.view;
+            if (v == null || !shownOn(v.cv, sc)) continue;
+            Point2D p = toChart(v.cv, v.tx, ev.getSceneX(), ev.getSceneY());
+            Rectangle b = v.dc.getBounds();
+            if (p == null || b == null || !b.contains(p)) continue;
+            int d = picked == null ? 0                                   // sin información de JavaFX: como antes
+                : pane != null ? (v.cv.getParent() == pane ? Integer.MAX_VALUE : -1)   // sobre un gráfico: solo ese
+                : sharedDepth(picked, v.cv);                             // sobre otra cosa: el gráfico más cercano
+            if (d < 0 || d < best) continue;
+            if (d > best) { out.clear(); best = d; }
+            out.add(s);
+        }
+        if (picked != null && pane == null)                             // empate entre gráficos distintos: no se sabe cuál
+            for (TradePanelStrategy s : out) if (s.view.cv != out.get(0).view.cv) return List.of();
+        return out;
+    }
+
+    /**
+     * El panel del gráfico donde está ese nodo: el padre del lienzo, o el primer contenedor que tiene un lienzo
+     * dentro (en MotiveWave, su CanvasPane). null si el ratón no está sobre ningún gráfico.
+     */
+    static javafx.scene.Node chartPaneOf(javafx.scene.Node picked) {
+        for (javafx.scene.Node n = picked; n != null; n = n.getParent()) {
+            if (n instanceof Canvas) return n.getParent();
+            if (n instanceof javafx.scene.Parent)
+                for (javafx.scene.Node c : ((javafx.scene.Parent) n).getChildrenUnmodifiable()) if (c instanceof Canvas) return n;
+        }
+        return null;
+    }
+
+    /** Profundidad del antepasado común más cercano de los dos nodos (-1 si no tienen ninguno). */
+    static int sharedDepth(javafx.scene.Node a, javafx.scene.Node b) {
+        Set<javafx.scene.Node> up = new HashSet<>();
+        for (javafx.scene.Node x = b; x != null; x = x.getParent()) up.add(x);
+        for (javafx.scene.Node x = a; x != null; x = x.getParent()) {
+            if (!up.contains(x)) continue;
+            int d = 0;
+            for (javafx.scene.Node y = x.getParent(); y != null; y = y.getParent()) d++;
+            return d;
+        }
+        return -1;
+    }
+
+    /**
      * Como en DeepCharts, el panel sigue al gráfico en el que trabajas: al pulsar en el gráfico de otro
      * activo con el Trade Panel activo, el panel pasa a ese activo (salvo con una colocación a medias).
      */
-    private static void follow(MouseEvent ev) {
+    private static void follow(List<TradePanelStrategy> under) {
         TradeEngine shown = PanelWindow.shown();
         if (shown == null || shown.isArmed()) return;
-        for (TradePanelStrategy s : LIVE) {
+        for (TradePanelStrategy s : under) {
             TradeEngine e = s.eng();
-            if (e == shown || !e.isActive() || !s.onChart(ev)) continue;
+            if (e == shown || !e.isActive()) continue;
             PanelWindow.follow(e);
             return;
         }
-    }
-
-    /** ¿La pulsación cae dentro del área de precios de este gráfico? */
-    private boolean onChart(MouseEvent ev) {
-        Canvas cv = chartCanvas;
-        AffineTransform tx = chartTx;
-        DrawContext dc = lastDraw;
-        if (cv == null || tx == null || dc == null || !shownOn(cv, sceneOf(ev))) return false;
-        Point2D p = toChart(cv, tx, ev.getSceneX(), ev.getSceneY());
-        Rectangle b = dc.getBounds();
-        return p != null && b != null && b.contains(p);
     }
 
     /** Distancia máxima (px) entre pulsar y soltar para que cuente como clic y no como arrastre. */
     private static final double CLICK_SLOP = 6;
     private double pressX, pressY;              // dónde empezó nuestra pulsación (escena, solo hilo JavaFX)
     private Point pressAt;                      // y en coordenadas del gráfico
+    private View pressView;                     // el dibujo con el que se mapeó esa pulsación
+
+    // ---- comprobación de la captura (hilo JavaFX) y diagnóstico de cada colocación ----
+    private double fxLastX = Double.NaN, fxLastY = Double.NaN;   // último movimiento mapeado por la captura
+    private long fxLastMs;
+    private int fxMiss;                                           // veces seguidas que no coincidió con MotiveWave
+    private volatile boolean fxBad;                               // mapeo descartado hasta el próximo dibujo distinto
+    private volatile int fxMoves, fxInside, nativeHovers;         // desde que se armó la colocación
+    private volatile long hoverSentMs;
+    private volatile boolean mapLogged;                           // el descarte del mapeo ya se anotó en esta colocación
 
     /** null = el evento no es de este gráfico (o no hay nada que hacer); true = consumirlo. */
     private Boolean fxMouseOne(MouseEvent ev) {
@@ -940,30 +1238,35 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         EventType<? extends MouseEvent> t = ev.getEventType();
         boolean armed = e.isActive() && e.isArmed();
         if (!armed && !capturing && !clickPending) return null;
-        Canvas cv = chartCanvas;
-        AffineTransform tx = chartTx;
-        DrawContext dc = lastDraw;
-        if (cv == null || tx == null || dc == null || !shownOn(cv, sceneOf(ev))) return null;
-        Point2D p = toChart(cv, tx, ev.getSceneX(), ev.getSceneY());
-        Rectangle b = dc.getBounds();
+        View v = view;
+        if (v == null || !shownOn(v.cv, sceneOf(ev))) return null;
+        Point2D p = toChart(v.cv, v.tx, ev.getSceneX(), ev.getSceneY());
+        Rectangle b = v.dc.getBounds();
+        boolean inBounds = p != null && b != null && b.contains(p);
         // dentro del área de precios de ESTE gráfico y no encima de un control (botones, campos…) de MotiveWave
-        boolean inside = p != null && b != null && b.contains(p) && !overControl(pickedNode(ev), cv);
+        boolean inside = inBounds && !overControl(pickedNode(ev), v.cv);
         if (t == MouseEvent.MOUSE_MOVED || (t == MouseEvent.MOUSE_DRAGGED && !capturing)) {
-            if (armed && inside) onHover(p, flags(ev), dc);     // la vista previa sigue al ratón (no se consume: cruz de MotiveWave)
+            if (armed && inBounds) { fxMoves++; noteFxMove(p); }
+            // la vista previa sigue al ratón (no se consume: cruz de MotiveWave); con el mapeo descartado, la da MotiveWave
+            if (armed && inside) {
+                fxInside++;
+                if (!fxBad && System.currentTimeMillis() - nativeHoverMs > NATIVE_FRESH_MS) hoverAt(p, v.dc, e);
+            }
             return null;
         }
         if (t == MouseEvent.MOUSE_PRESSED) {
             capturing = false; clickPending = false;
-            if (armed && p != null && b != null && b.contains(p) && !inside) {
+            if (armed && inBounds && !inside) {
                 javafx.scene.Node n = pickedNode(ev);
                 trace("clic con la orden armada sobre un control de MotiveWave (" + (n == null ? "?" : n.getClass().getSimpleName()) + "): no se coloca");
             }
-            if (!armed || !inside) return null;
+            if (!armed || !inside || fxBad) return null;        // mapeo descartado: el clic lo entrega MotiveWave
             ownState();
             if (onButton(p)) return null;                       // botón SL/TP/X/#N o número de una etiqueta: lo gestiona MotiveWave
             capturing = true;
             pressX = ev.getSceneX(); pressY = ev.getSceneY();
             pressAt = new Point((int) Math.round(p.getX()), (int) Math.round(p.getY()));
+            pressView = v;
             if (ev.getButton() == MouseButton.SECONDARY) { e.disarm(); lastCancelMs = System.currentTimeMillis(); }   // clic derecho = cancelar, como en DeepCharts
             return true;
         }
@@ -978,9 +1281,12 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
             // movido un pelo): vale si no se ha desplazado más de unos píxeles desde que se pulsó
             capturing = false; clickPending = true;
             Point at = pressAt;
-            if (ev.getButton() == MouseButton.PRIMARY && at != null
-                && Math.hypot(ev.getSceneX() - pressX, ev.getSceneY() - pressY) <= CLICK_SLOP)
-                onClick(at, flags(ev));
+            View pv = pressView;
+            if (ev.getButton() == MouseButton.PRIMARY && at != null && pv != null
+                && Math.hypot(ev.getSceneX() - pressX, ev.getSceneY() - pressY) <= CLICK_SLOP) {
+                traceClick(at, pv);
+                clickAt(at, flags(ev), pv.dc);
+            }
             return true;
         }
         return true;                                            // DRAGGED de una pulsación nuestra
