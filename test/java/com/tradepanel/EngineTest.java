@@ -1351,6 +1351,28 @@ public final class EngineTest {
             eq("nodos sin relación", -1, TradePanelStrategy.sharedDepth(new javafx.scene.layout.Pane(), cvA));
         });
 
+        test("desplegables: arriba un activo una vez; en Cuenta, las cuentas de ese activo", () -> {
+            // "activo|cuenta"
+            java.util.function.Function<String, String> sym = s -> s.substring(0, s.indexOf('|'));
+            java.util.List<String> act = java.util.List.of("ESZ6|A", "MNQZ6|A", "MNQZ6|B", "MNQZ6|C");
+            java.util.Map<String, String> last = new java.util.HashMap<>();
+            eq("sin historial: el primero de cada activo", java.util.List.of("ESZ6|A", "MNQZ6|A"),
+                PanelWindow.onePerSymbol(act, sym, null, last));
+            eq("el actual manda en su activo", java.util.List.of("ESZ6|A", "MNQZ6|C"),
+                PanelWindow.onePerSymbol(act, sym, "MNQZ6|C", last));
+            last.put("MNQZ6", "MNQZ6|B");
+            eq("desde el ES, el NQ vuelve a la última cuenta usada", java.util.List.of("ESZ6|A", "MNQZ6|B"),
+                PanelWindow.onePerSymbol(act, sym, "ESZ6|A", last));
+            last.put("MNQZ6", "MNQZ6|X");
+            eq("la última cuenta ya no está activada: el primero", java.util.List.of("ESZ6|A", "MNQZ6|A"),
+                PanelWindow.onePerSymbol(act, sym, "ESZ6|A", last));
+            eq("el actual desactivado no cuenta", java.util.List.of("ESZ6|A", "MNQZ6|A"),
+                PanelWindow.onePerSymbol(act, sym, "MNQZ6|Z", new java.util.HashMap<>()));
+            eq("cuentas del NQ", java.util.List.of("MNQZ6|A", "MNQZ6|B", "MNQZ6|C"), PanelWindow.sameSymbol(act, sym, "MNQZ6"));
+            eq("una sola cuenta en el ES", java.util.List.of("ESZ6|A"), PanelWindow.sameSymbol(act, sym, "ESZ6"));
+            eq("sin activo", java.util.List.of(), PanelWindow.sameSymbol(act, sym, null));
+        });
+
         test("ajustes por activo: la clave es la raíz del futuro", () -> {
             eq("NQ diciembre", "NQ", Config.instrumentKey("NQZ6"));
             eq("NQ otro vencimiento", "NQ", Config.instrumentKey("nqh27"));

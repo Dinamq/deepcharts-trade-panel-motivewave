@@ -240,6 +240,8 @@ final class PanelWindow {
     private final InfoRow rowDaily = new InfoRow(T.t("P/L diario"));
     private final Label lblBroker = label("—", "tp-val");
     private final Label lblAccount = label("—", "tp-val");
+    private final Node accChevron = chevron();       // solo con varias cuentas activadas en el activo
+    private HBox accField;
 
     // controles
     private final Combo cbQtyMode = new Combo(null, "Qty", "Risk", "Promediado");
@@ -320,6 +322,7 @@ final class PanelWindow {
 
     private void bind(TradeEngine e) {
         engine = e;
+        if (e.symbol() != null) LAST_BY_SYMBOL.put(e.symbol(), e);
         load(e.cfg);
         refresh();
     }
@@ -383,7 +386,16 @@ final class PanelWindow {
         avgBox.getChildren().addAll(tot, pct);
         b.getChildren().add(avgBox);
         b.getChildren().add(field(label(T.t("Bróker"), "tp-dim"), grow(), lblBroker));
-        b.getChildren().add(field(label(T.t("Cuenta"), "tp-dim"), grow(), lblAccount));
+        HBox.setMargin(accChevron, new Insets(0, 0, 0, 6));
+        accChevron.setVisible(false); accChevron.setManaged(false);
+        accField = field(label(T.t("Cuenta"), "tp-dim"), grow(), lblAccount, accChevron);
+        Tooltip.install(accField, new Tooltip(T.t("Cuenta a la que van las órdenes. Con varias cuentas activadas en este activo, pulsa para cambiar de cuenta")));
+        accField.setOnMousePressed(ev -> {
+            if (ev.getButton() != MouseButton.PRIMARY || accounts().size() < 2) return;
+            ev.consume();
+            if (!justClosed(accField)) accountMenu(accField);
+        });
+        b.getChildren().add(accField);
         Label lDiff = label(T.t("Dif. en ticks"), "tp-dim");
         HBox diff = field(ckTickDiff, lDiff, grow(), spTickDiff);
         diff.setSpacing(7);
@@ -567,21 +579,70 @@ final class PanelWindow {
     //  estrategias Multi (como en DeepCharts: ajustes -> nueva estrategia -> añadir brackets -> guardar)
     // ------------------------------------------------------------------
 
+    /** Última cuenta mostrada de cada activo: al elegir el activo arriba, el panel vuelve a ella (solo hilo JavaFX). */
+    private static final java.util.Map<String, TradeEngine> LAST_BY_SYMBOL = new java.util.HashMap<>();
+
+    /**
+     * Un elemento por activo, en el orden de la lista: el actual si es de ese activo; si no, el último que se
+     * mostró de ese activo (si sigue en la lista); si no, el primero.
+     */
+    static <E> java.util.List<E> onePerSymbol(java.util.List<E> list, java.util.function.Function<E, String> symbol,
+                                             E current, java.util.Map<String, E> last) {
+        java.util.Map<String, E> pick = new java.util.LinkedHashMap<>();
+        for (E e : list) pick.putIfAbsent(symbol.apply(e), e);
+        for (java.util.Map.Entry<String, E> en : pick.entrySet()) {
+            E l = last.get(en.getKey());
+            if (current != null && list.contains(current) && java.util.Objects.equals(symbol.apply(current), en.getKey())) en.setValue(current);
+            else if (l != null && list.contains(l)) en.setValue(l);
+        }
+        return new java.util.ArrayList<>(pick.values());
+    }
+
+    /** Los elementos de la lista con ese activo (las cuentas activadas en él). */
+    static <E> java.util.List<E> sameSymbol(java.util.List<E> list, java.util.function.Function<E, String> symbol, String sym) {
+        java.util.List<E> out = new java.util.ArrayList<>();
+        if (sym == null) return out;
+        for (E e : list) if (sym.equals(symbol.apply(e))) out.add(e);
+        return out;
+    }
+
+    /** Cuentas activadas en el activo del panel. */
+    private java.util.List<TradeEngine> accounts() {
+        TradeEngine e = engine;
+        return e == null ? java.util.List.of() : sameSymbol(TradePanelStrategy.activeEngines(), TradeEngine::symbol, e.symbol());
+    }
+
     /** Desplegable del activo: los gráficos con el Trade Panel activado (MotiveWave no deja cambiar el activo de un gráfico). */
     private void symbolMenu(Node owner) {
         ContextMenu menu = new ContextMenu();
         menu.getStyleClass().add("tp-menu");
-        java.util.List<TradeEngine> list = TradePanelStrategy.activeEngines();
-        java.util.Map<String, Integer> count = new java.util.HashMap<>();
-        for (TradeEngine e : list) count.merge(e.symbol(), 1, Integer::sum);
+        java.util.List<TradeEngine> all = TradePanelStrategy.activeEngines();
+        java.util.List<TradeEngine> list = onePerSymbol(all, TradeEngine::symbol, engine, LAST_BY_SYMBOL);
         for (TradeEngine e : list) {
-            String name = e.symbol() + (count.get(e.symbol()) > 1 ? "  ·  " + e.accountName() : "");
+            int n = sameSymbol(all, TradeEngine::symbol, e.symbol()).size();
+            String name = e.symbol() + (n > 1 ? "  ·  " + n + T.t(" cuentas") : "");
             MenuItem it = new MenuItem((e == engine ? "✓  " : "     ") + name);
             it.setOnAction(a -> { if (e != engine) show(e, alwaysOnTop); });
             menu.getItems().add(it);
         }
         if (!list.isEmpty()) menu.getItems().add(new SeparatorMenuItem());
         MenuItem hint = new MenuItem(T.t("Otro activo: añade el Trade Panel a su gráfico y pulsa Activate"));
+        hint.setDisable(true);
+        menu.getItems().add(hint);
+        showMenu(menu, owner);
+    }
+
+    /** Desplegable de la cuenta: las cuentas activadas en el activo del panel (solo si hay más de una). */
+    private void accountMenu(Node owner) {
+        ContextMenu menu = new ContextMenu();
+        menu.getStyleClass().add("tp-menu");
+        for (TradeEngine e : accounts()) {
+            MenuItem it = new MenuItem((e == engine ? "✓  " : "     ") + e.accountName());
+            it.setOnAction(a -> { if (e != engine) show(e, alwaysOnTop); });
+            menu.getItems().add(it);
+        }
+        menu.getItems().add(new SeparatorMenuItem());
+        MenuItem hint = new MenuItem(T.t("Otra cuenta: abre otra pestaña con este activo, añade el Trade Panel y pulsa Activate con esa cuenta"));
         hint.setDisable(true);
         menu.getItems().add(hint);
         showMenu(menu, owner);
@@ -959,6 +1020,9 @@ final class PanelWindow {
         rowDaily.set(TradeEngine.money(s.dailyPnl), s.dailyPnl);
         lblBroker.setText(s.broker);
         lblAccount.setText(s.account);
+        boolean many = accounts().size() > 1;
+        accChevron.setVisible(many); accChevron.setManaged(many);
+        if (accField != null) toggle(accField, "tp-pick", many);
         stratInfo();
         String k = s.armedKind;
         bBuyMkt.armed(s.armedBuy && "MKT".equals(k));   bSellMkt.armed(!s.armedBuy && "MKT".equals(k));
@@ -1322,6 +1386,7 @@ final class PanelWindow {
         ".tp-status-armed { -fx-text-fill: #ff8c1a; -fx-font-weight: bold; }",
         ".tp-glyph { -fx-stroke: #9a9aa5; -fx-stroke-width: 1.3; -fx-fill: transparent; }",
         ".tp-arrow { -fx-cursor: hand; }",
+        ".tp-pick { -fx-cursor: hand; }",
         ".tp-arrow:hover .tp-glyph { -fx-stroke: white; }",
         ".tp-input { -fx-background-color: transparent; -fx-background-insets: 0; -fx-background-radius: 0; -fx-border-width: 0; -fx-padding: 0 1 0 1;"
             + " -fx-text-fill: #e4e4e8; -fx-alignment: center-right; -fx-highlight-fill: #3d5a80; -fx-highlight-text-fill: white;"

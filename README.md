@@ -34,12 +34,12 @@
 
 ---
 
-## 🆕 What's new in v1.0.8
+## 🆕 What's new in v1.0.9
 
 - 🖱️ **Clicks always go to the chart you are looking at.** MotiveWave keeps the charts of the other tabs loaded, stacked behind the visible one. A chart in a hidden tab could take the click: the order went out at a wrong price ("sell limit below the bid"), or the preview didn't show and nothing seemed to happen until the strategy was removed and added again. Now only the chart under the mouse reacts.
 - 🎯 **Correct click price with other indicators on the chart.** An indicator that draws on the chart in a certain way could shift the price of the click by many points. The panel now reads the chart's real scale.
 - 💾 **Settings per instrument.** Quantity, SL / TP, OCO, Server / Client, BE and trailing are saved for each instrument (NQ, ES, MNQ...). A 40-tick stop on NQ no longer becomes a 40-tick stop on ES after a restart. Exit strategies are shared; the one selected is per instrument. The first time, every instrument starts with the settings you already had.
-- 👥 **Several accounts on the same instrument:** the instrument dropdown lists each one with its account name (`NQZ6 · account`).
+- 👥 **Several accounts on the same instrument:** the dropdown at the top picks the **instrument**, and the **Account** field picks the **account**. When an instrument is activated on more than one account, the Account field shows a ▾ arrow: click it to switch.
 - 🏷️ Every captured click is written to the MotiveWave log with its price, to find any remaining problem.
 
 <details>
@@ -115,7 +115,9 @@ Activate the Trade Panel once on a chart of each instrument (for example NQ and 
 
 Open one tab per account with a chart of the instrument, and activate the Trade Panel in each one with its account. Each chart trades its own account, shows 🟢, and its orders stay safe when you look at another tab.
 
-- To trade an account, click on its chart: the panel switches to that account. Or pick it in the dropdown (`NQZ6 · account`).
+- To trade an account, click on its chart: the panel switches to that account. Or click the panel's **Account** field (it shows a ▾ arrow when there is more than one account) and pick it there.
+- The dropdown at the top lists each instrument once (`MNQZ6 · 3 accounts`). Picking an instrument brings back the last account you used with it.
+- Switching tabs doesn't switch the panel: click on the chart.
 - The click on a chart always goes to **that chart's account**.
 - Don't close those tabs or remove the Trade Panel from them: that cancels the orders of that account (rule 2 in [Good to know](#-good-to-know-rules-that-come-from-motivewave)).
 - If you also use an MT5 copier, filter it to the account you want to copy, or every account will be copied.
@@ -160,7 +162,7 @@ MKT, STP and STP LMT entries work the same in both modes. **Server** is the safe
 - MotiveWave rejects strategy orders on *Trade Copier* accounts (see [Copy trading](#-copy-trading)).
 
 **5. One panel window for everything.**
-There is a single panel. It trades the instrument shown at the top and the account shown in its **Account** field: check them before pressing BUY or SELL. It switches when you click on another chart (unless an order is armed) or when you pick another line in its dropdown.
+There is a single panel. It trades the instrument shown at the top and the account shown in its **Account** field: check them before pressing BUY or SELL. It switches when you click on another chart (unless an order is armed), when you pick another instrument at the top, or another account in the **Account** field.
 
 **6. Settings are per instrument, not per account.**
 Two accounts trading NQ use the same saved NQ settings (each keeps its own changes until MotiveWave restarts). If your accounts have different sizes, check the quantity when you switch.

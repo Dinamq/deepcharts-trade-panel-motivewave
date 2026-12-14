@@ -325,6 +325,9 @@ final class T {
         M.put("versión", "version");
         M.put("Activo que opera el panel: elige otro de los gráficos con el Trade Panel activado", "Instrument the panel trades: pick another chart where the Trade Panel is active");
         M.put("Otro activo: añade el Trade Panel a su gráfico y pulsa Activate", "Another instrument: add the Trade Panel to its chart and press Activate");
+        M.put(" cuentas", " accounts");
+        M.put("Otra cuenta: abre otra pestaña con este activo, añade el Trade Panel y pulsa Activate con esa cuenta", "Another account: open another tab with this instrument, add the Trade Panel and press Activate with that account");
+        M.put("Cuenta a la que van las órdenes. Con varias cuentas activadas en este activo, pulsa para cambiar de cuenta", "Account the orders go to. With several accounts activated on this instrument, click to switch account");
         M.put("Este gráfico ahora es ", "This chart is now ");
         M.put(" pero el Trade Panel sigue operando ", " but the Trade Panel still trades ");
         M.put(": pulsa Deactivate y luego Activate para operar el nuevo activo.", ": press Deactivate and then Activate to trade the new instrument.");
