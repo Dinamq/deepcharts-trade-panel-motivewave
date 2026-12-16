@@ -390,6 +390,57 @@ public final class EngineTest {
             check("límite a stop + 2 ticks", l != null && l.limit == 103.5f && l.qty == 2);
         });
 
+        test("máximo de contratos: lo que lo supera no se coloca, no se cambia ni se dispara", () -> {
+            Env e = new Env(100f);
+            e.eng.optMaxQty = 3;
+            e.eng.cfg.qty = 2;
+            e.eng.arm(true, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(98f, false, false, false);
+            eq("+2 cabe en 3", 1, e.sim.activeCount());
+            e.eng.arm(true, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(97f, false, false, false);
+            eq("+2 más superaría 3: no sale", 1, e.sim.activeCount());
+            check("aviso con el máximo", e.status().contains("NO enviada") && e.status().contains("máximo de 3"));
+            String ent = null;
+            for (LineModel m : e.eng.lines()) if (m.kind == LineModel.Kind.ENTRY) ent = m.id;
+            e.eng.editQty(ent, 4);
+            eq("subir la entrada a 4 tampoco", 2, e.sim.working(Enums$OrderType.LIMIT, true).qty);
+            check("aviso de cantidad", e.status().contains("Cantidad NO cambiada"));
+            e.eng.editQty(ent, 3);
+            eq("a 3 sí", 3, e.sim.working(Enums$OrderType.LIMIT, true).qty);
+            e.eng.arm(false, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(103f, false, false, false);
+            eq("el otro lado tiene su propio máximo", 2, e.sim.activeCount());
+
+            e.sim.price(97.75f);                                // el ask toca 98: se ejecuta la compra de 3
+            eq("largo 3", 3, e.sim.position);
+            e.eng.cfg.qty = 1;
+            e.eng.arm(true, TradeEngine.Kind.STOP_LIMIT);
+            e.eng.chartClick(101f, false, false, false);
+            check("con 3 abiertos, +1 STP LMT no se coloca", e.lineWith("STP LMT") == null && e.status().contains("NO enviada"));
+        });
+
+        test("máximo de contratos: si la posición crece desde fuera, se cancelan las entradas que ya no caben", () -> {
+            Env e = new Env(100f);
+            e.eng.optMaxQty = 3;
+            e.eng.cfg.qty = 1;
+            e.eng.arm(true, TradeEngine.Kind.STOP_LIMIT);           // emulada: aún no está en el bróker
+            e.eng.chartClick(103f, false, false, false);
+            e.eng.arm(true, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(97f, false, false, false);
+            eq("dos entradas de 1", 1, e.sim.activeCount());
+            check("la STP LMT está", e.lineWith("STP LMT") != null);
+            e.sim.position = 2;                                     // +2 desde el DOM o el bróker: 2 + 1 + 1 = 4
+            e.sim.price(100.25f);
+            check("la más nueva (LMT) se cancela", e.sim.working(Enums$OrderType.LIMIT, true) == null);
+            check("la STP LMT sigue: 2 + 1 = 3 cabe", e.lineWith("STP LMT") != null);
+            check("aviso", e.status().contains("ATENCIÓN") && e.status().contains("máximo de 3"));
+            e.sim.position = 3;                                     // otro contrato más desde fuera
+            e.sim.price(103f);                                      // toca el stop de la STP LMT
+            eq("la STP LMT no se dispara", 0, e.sim.activeCount());
+            check("y se quita", e.lineWith("STP LMT") == null);
+        });
+
         test("ejecución parcial: las salidas crecen con cada tramo", () -> {
             Env e = new Env(100f);
             Config c = e.eng.cfg;
@@ -1373,6 +1424,20 @@ public final class EngineTest {
             eq("sin activo", java.util.List.of(), PanelWindow.sameSymbol(act, sym, null));
         });
 
+        test("una gráfica, varias cuentas: el gráfico opera la cuenta elegida en el panel", () -> {
+            java.util.function.Function<String, String> sym = s -> s.substring(0, s.indexOf('|'));
+            java.util.Set<String> activas = new java.util.HashSet<>(java.util.Set.of("MNQZ6|A", "MNQZ6|B", "ESZ6|A"));
+            java.util.Map<String, String> elegida = new java.util.HashMap<>();
+            eq("sin elegir: la suya", "MNQZ6|A", TradePanelStrategy.pick("MNQZ6|A", sym, activas::contains, elegida));
+            elegida.put("MNQZ6", "MNQZ6|B");
+            eq("elegida B en el panel: el gráfico de A opera B", "MNQZ6|B", TradePanelStrategy.pick("MNQZ6|A", sym, activas::contains, elegida));
+            eq("el gráfico de B también", "MNQZ6|B", TradePanelStrategy.pick("MNQZ6|B", sym, activas::contains, elegida));
+            eq("otro activo no cambia", "ESZ6|A", TradePanelStrategy.pick("ESZ6|A", sym, activas::contains, elegida));
+            activas.remove("MNQZ6|B");
+            eq("B desactivada: cada gráfico vuelve a la suya", "MNQZ6|A", TradePanelStrategy.pick("MNQZ6|A", sym, activas::contains, elegida));
+            eq("sin motor", null, TradePanelStrategy.pick(null, sym, activas::contains, elegida));
+        });
+
         test("ajustes por activo: la clave es la raíz del futuro", () -> {
             eq("NQ diciembre", "NQ", Config.instrumentKey("NQZ6"));
             eq("NQ otro vencimiento", "NQ", Config.instrumentKey("nqh27"));
@@ -1543,6 +1608,499 @@ public final class EngineTest {
             eq("de vuelta al español", "1234,50 $", TradeEngine.money(1234.5));
         });
 
+        // ---- fallos vistos en el log del 16 de diciembre de 2026 y su familia ----
+
+        test("cierre hecho por fuera: el botón de cerrar del panel no abre una posición contraria", () -> {
+            for (boolean flat : new boolean[]{false, true}) {
+                Env e = openLong(8);
+                e.sim.closeOutside(8, true);               // cerrada desde MotiveWave: la cuenta está a 0
+                eq("la cuenta está a 0", 0, e.sim.account());
+                if (flat) e.eng.cancelAndFlat(); else e.eng.lineButton("POS", "X");
+                eq((flat ? "Flat" : "X") + ": la cuenta sigue a 0", 0, e.sim.account());
+            }
+        });
+
+        test("cierre hecho por fuera: el panel se entera, y lo siguiente se cuenta bien", () -> {
+            Env e = openLong(8);
+            e.eng.optExtMs = 0;
+            e.sim.closeOutside(8, true);
+            e.sim.price(100f); e.sim.price(100f);
+            check("ya no dibuja la posición" + e.dump(), e.line("POS") == null);
+            eq("posición del panel", 0, e.eng.snapshot().openQty);
+            e.eng.cfg.qty = 5;
+            e.eng.market(false);                           // ahora una venta de 5
+            eq("la cuenta queda en -5", -5, e.sim.account());
+            eq("y el panel también", -5, e.eng.snapshot().openQty);
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, true);
+            check("con su stop de 5", st != null && st.qty == 5);
+            e.sim.price(100f); e.sim.price(100f);
+            check("que sigue vivo después", st != null && st.isActive());
+            e.eng.lineButton("POS", "X");
+            eq("cerrada del todo", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("la cuenta da 0 solo un momento (corte del bróker): el stop no se toca", () -> {
+            Env e = openLong(8);                           // con el plazo normal
+            e.sim.outside = -8;
+            for (int i = 0; i < 5; i++) e.sim.price(100f);
+            e.eng.lineButton("POS", "X");
+            check("cierre no enviado: " + e.status(), e.status().contains("NO enviado"));
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("el stop sigue puesto", st != null && st.qty == 8);
+            e.sim.outside = 0;                             // vuelve el dato bueno
+            e.sim.price(100f);
+            eq("el panel sigue en 8", 8, e.eng.snapshot().openQty);
+            e.eng.lineButton("POS", "X");
+            eq("y ya se puede cerrar", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("si la posición dada por cerrada reaparece en la cuenta, el panel la recupera y avisa", () -> {
+            Env e = openLong(8);
+            e.eng.optExtMs = 0;
+            e.sim.outside = -8;
+            e.sim.price(100f); e.sim.price(100f);
+            eq("a cero", 0, e.eng.snapshot().openQty);
+            e.sim.outside = 0;
+            e.sim.price(100f); e.sim.price(100f);
+            eq("recuperada", 8, e.eng.snapshot().openQty);
+            check("avisa de que está sin stop: " + e.status(), e.status().contains("SIN stop"));
+            e.eng.lineButton("POS", "X");
+            eq("se puede cerrar", 0, e.sim.account());
+        });
+
+        test("todos los avisos nuevos tienen su texto en inglés y salen en rojo", () -> {
+            T.en = true;
+            try {
+                Env e = openLong(8);
+                e.sim.market = "REJECT";
+                e.eng.lineButton("POS", "X");
+                check(e.status(), e.status().startsWith("WARNING: the broker REJECTED") && !e.eng.notice().isEmpty());
+                e.sim.market = "FILL"; e.eng.optExtMs = 0;
+                e.sim.closeOutside(8, true);
+                e.sim.price(100f); e.sim.price(100f);
+                check(e.status(), e.status().startsWith("WARNING: the position was closed outside"));
+            } finally { T.en = false; }
+        });
+
+        test("cierre por fuera que deja a cero lo que lleva MotiveWave: no se tira el stop de la posición real", () -> {
+            Env e = openLong(8);
+            e.eng.optExtMs = 0;
+            e.sim.closeOutside(8, true);
+            e.sim.price(100f); e.sim.price(100f);
+            e.eng.cfg.qty = 8;
+            e.eng.market(false);                           // MotiveWave cree que 8 - 8 = 0 y avisa de "posición cerrada"
+            eq("la cuenta está en -8", -8, e.sim.account());
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, true);
+            check("el stop de los 8 sigue puesto", st != null && st.qty == 8);
+            eq("el panel muestra -8", -8, e.eng.snapshot().openQty);
+        });
+
+        test("cierre parcial por fuera: el stop se ajusta a lo que queda", () -> {
+            Env e = openLong(8);
+            e.eng.optExtMs = 0;
+            e.sim.closeOutside(5, false);
+            e.sim.price(100f); e.sim.price(100f);
+            eq("el panel muestra 3", 3, e.eng.snapshot().openQty);
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("stop de 3" + e.dump(), st != null && st.qty == 3);
+            e.sim.price(80f);                              // salta el stop
+            eq("la cuenta queda a 0, no girada", 0, e.sim.account());
+        });
+
+        test("cierre rechazado por el bróker: se avisa, el stop se queda y se puede repetir", () -> {
+            for (boolean flat : new boolean[]{false, true}) {
+                Env e = openLong(8);
+                e.sim.market = "REJECT";
+                if (flat) e.eng.cancelAndFlat(); else e.eng.lineButton("POS", "X");
+                eq("la posición sigue abierta", 8, e.sim.account());
+                check("el stop la sigue protegiendo", e.sim.working(Enums$OrderType.STOP, false) != null);
+                check("avisa en rojo: " + e.status(), e.status().contains("ATENCIÓN") && !e.eng.notice().isEmpty());
+                eq("sin el cierre de MotiveWave que para el motor 30 s", 0, e.sim.blockingCloses);
+                e.sim.market = "FILL";
+                if (flat) e.eng.cancelAndFlat(); else e.eng.lineButton("POS", "X");
+                eq("a la segunda se cierra", 0, e.sim.account());
+                eq("y no queda nada vivo", 0, e.sim.activeCount());
+            }
+        });
+
+        test("cierre sin respuesta: los clics repetidos no mandan otro cierre", () -> {
+            Env e = openLong(8);
+            e.sim.market = "SILENT";
+            e.eng.lineButton("POS", "X");
+            e.eng.lineButton("POS", "X");
+            e.eng.cancelAndFlat();
+            int n = 0;
+            SimBroker.SimOrder first = null;
+            for (SimBroker.SimOrder o : e.sim.orders) if (o.type == Enums$OrderType.MARKET && !o.buy) { n++; if (first == null) first = o; }
+            eq("un solo cierre enviado", 1, n);
+            check("el stop sigue puesto", e.sim.working(Enums$OrderType.STOP, false) != null);
+            if (first != null) e.sim.fill(first, 8, 100f); // al final contesta
+            eq("cuenta a 0", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("cierre sin respuesta: pasado el plazo se avisa y se puede volver a intentar", () -> {
+            Env e = openLong(8);
+            e.eng.optAnswerMs = 0;
+            e.sim.market = "SILENT";
+            e.eng.lineButton("POS", "X");
+            sleep(5);
+            e.sim.price(100f);
+            check("avisa: " + e.status(), e.status().contains("ATENCIÓN"));
+            e.sim.market = "FILL";
+            e.eng.lineButton("POS", "X");
+            eq("cerrada", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("entrada a mercado sin respuesta: se avisa y no bloquea las siguientes con el máximo", () -> {
+            Env e = new Env(100f);
+            e.eng.optMaxQty = 16; e.eng.optAnswerMs = 0;
+            e.eng.cfg.qty = 16; e.eng.cfg.oco = true; e.eng.cfg.slOn = true; e.eng.cfg.slTicks = 40;
+            e.sim.market = "SILENT"; e.sim.slowCancel = true;
+            e.eng.market(true);
+            SimBroker.SimOrder lost = e.sim.orders.get(0);
+            sleep(5);
+            e.sim.price(100f);
+            check("avisa: " + e.status(), e.status().contains("ATENCIÓN"));
+            e.sim.market = "FILL"; e.sim.slowCancel = false;
+            e.eng.cfg.qty = 8;
+            e.eng.market(true);
+            eq("la siguiente entra", 8, e.sim.account());
+            e.sim.fill(lost, 16, 100f);                    // y si la primera contesta tarde, lleva su stop
+            int stops = 0;
+            for (SimBroker.SimOrder o : e.sim.orders) if (o.isActive() && o.type == Enums$OrderType.STOP) stops += o.qty;
+            eq("todo protegido", 24, stops);
+        });
+
+        test("cancelar todo: una entrada que se ejecuta mientras se cancela lleva su stop", () -> {
+            for (boolean flat : new boolean[]{false, true}) {
+                Env e = new Env(100f);
+                e.eng.cfg.qty = 2; e.eng.cfg.oco = true; e.eng.cfg.slOn = true; e.eng.cfg.slTicks = 40;
+                e.eng.arm(true, TradeEngine.Kind.LIMIT);
+                e.eng.chartClick(98f, false, false, false);
+                e.sim.slowCancel = true;                   // la cancelación va de camino…
+                if (flat) e.eng.cancelAndFlat(); else e.eng.cancelAll();
+                e.sim.price(97.75f);                       // …y la entrada se ejecuta antes
+                if (flat) {
+                    // Flat pide quedarse a cero: lo que se ejecute mientras se cancela se cierra también
+                    e.sim.slowCancel = false; e.sim.deliverCancels();
+                    eq("Flat: cuenta a 0", 0, e.sim.account());
+                    eq("Flat: sin órdenes sueltas", 0, e.sim.activeCount());
+                    continue;
+                }
+                eq("ejecutada", 2, e.sim.account());
+                SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+                check("Cancelar: lleva su stop", st != null && st.qty == 2);
+            }
+        });
+
+        test("entrada ejecutada en parte (MotiveWave no avisa): lo ejecutado ya lleva su stop", () -> {
+            Env e = new Env(100f);
+            e.sim.partialEvents = false; e.eng.optPartMs = 0; e.eng.optExtMs = 0;
+            e.eng.cfg.qty = 8; e.eng.cfg.oco = true; e.eng.cfg.slOn = true; e.eng.cfg.slTicks = 40;
+            e.eng.arm(true, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(98f, false, false, false);
+            SimBroker.SimOrder ent = e.sim.orders.get(0);
+            e.sim.fill(ent, 3, 98f);
+            for (int i = 0; i < 3; i++) e.sim.price(99f);
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("stop de 3" + e.dump(), st != null && st.qty == 3);
+            eq("el panel muestra los 3", 3, e.eng.snapshot().openQty);
+            e.sim.fill(ent, 5, 98f);
+            for (int i = 0; i < 3; i++) e.sim.price(99f);
+            eq("y al llenarse, de 8", 8, st == null ? 0 : st.qty);
+            eq("posición 8", 8, e.eng.snapshot().openQty);
+        });
+
+        test("objetivo ejecutado en parte (MotiveWave no avisa): el stop se reduce y cerrar no gira la posición", () -> {
+            Env e = openLong(8);
+            e.sim.partialEvents = false; e.eng.optPartMs = 0; e.eng.optExtMs = 0;
+            e.eng.lineButton("POS", "TP");
+            e.eng.chartClick(110f, false, false, false);
+            SimBroker.SimOrder tp = e.sim.working(Enums$OrderType.LIMIT, false), st = e.sim.working(Enums$OrderType.STOP, false);
+            e.sim.fill(tp, 3, 110f);
+            for (int i = 0; i < 3; i++) e.sim.price(109f);
+            eq("el panel muestra 5", 5, e.eng.snapshot().openQty);
+            eq("la cuenta tiene 5", 5, e.sim.account());
+            e.eng.lineButton("POS", "X");
+            for (int i = 0; i < 3; i++) e.sim.price(109f);
+            eq("cerrada justo a 0", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+            check("existía el stop", st != null);
+        });
+
+        test("máximo de contratos: cuenta también lo abierto por fuera del panel", () -> {
+            Env e = new Env(100f);
+            e.eng.optMaxQty = 5;
+            e.sim.outside = 4;                             // 4 comprados en el DOM
+            e.eng.cfg.qty = 2;
+            e.eng.market(true);
+            eq("no entra", 0, e.sim.orders.size());
+            e.eng.cfg.qty = 1;
+            e.eng.market(true);
+            eq("con 1 sí", 5, e.sim.account());
+        });
+
+        test("cambiar la cantidad de una entrada que ya no está viva: lo dice", () -> {
+            Env e = new Env(100f);
+            e.eng.cfg.qty = 2;
+            e.eng.arm(true, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(98f, false, false, false);
+            String id = e.lineWith("Subm | +2 LMT").id;
+            e.sim.orders.get(0).state = "CANCELLED";       // cancelada, pero su aviso aún no ha llegado
+            e.eng.editQty(id, 5);
+            check("no dice que la ha cambiado: " + e.status(), e.status().contains("NO cambiada"));
+        });
+
+        // ---- máximo de contratos de la cuenta: el bróker suma también el stop y el objetivo que siguen puestos ----
+
+        test("cierre con el máximo de la cuenta: +8 con stop y objetivo de 8 y máximo de 10 se cierra a la primera", () -> {
+            for (boolean flat : new boolean[]{false, true}) {
+                Env e = openLongTp(8, 10);
+                eq("stop y objetivo puestos", 2, e.sim.activeCount());
+                if (flat) e.eng.cancelAndFlat(); else e.eng.lineButton("POS", "X");
+                eq((flat ? "Flat" : "X") + ": cuenta a 0", 0, e.sim.account());
+                eq("sin rechazos", 0, e.sim.rejected);
+                eq("sin órdenes sueltas", 0, e.sim.activeCount());
+            }
+        });
+
+        test("cierre: el stop no se quita en ningún momento, y el cierre espera a que se cancele el objetivo", () -> {
+            Env e = openLongTp(8, 10);
+            e.sim.slowCancel = true;
+            e.eng.lineButton("POS", "X");
+            eq("aún no se ha enviado el cierre", 8, e.sim.account());
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("el stop sigue", st != null && st.qty == 8 && !st.cancelAsked);
+            e.eng.lineButton("POS", "X"); e.eng.cancelAndFlat();       // más clics mientras tanto
+            e.sim.slowCancel = false;
+            e.sim.deliverCancels();
+            eq("cerrada", 0, e.sim.account());
+            eq("una sola vez", 0, e.sim.rejected);
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("cierre: si el objetivo se ejecuta mientras se cancela, no se manda otro cierre", () -> {
+            Env e = openLongTp(8, 10);
+            e.sim.slowCancel = true;
+            e.eng.lineButton("POS", "X");
+            e.sim.fill(e.sim.working(Enums$OrderType.LIMIT, false), 8, 110f);
+            e.sim.slowCancel = false;
+            e.sim.deliverCancels();
+            e.sim.price(100f); e.sim.price(100f);
+            eq("cuenta a 0, no girada", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("cierre rechazado: el objetivo que se quitó vuelve a su sitio", () -> {
+            Env e = openLongTp(8, 0);
+            e.sim.market = "REJECT";
+            e.eng.lineButton("POS", "X");
+            SimBroker.SimOrder tp = e.sim.working(Enums$OrderType.LIMIT, false), st = e.sim.working(Enums$OrderType.STOP, false);
+            check("objetivo de 8 en 110", tp != null && tp.qty == 8 && tp.limit == 110f);
+            check("stop de 8", st != null && st.qty == 8);
+            e.sim.market = "FILL";
+            e.eng.lineButton("POS", "X");
+            eq("a la segunda se cierra", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("cierre de una estrategia de salida (varios objetivos) con el máximo de la cuenta", () -> {
+            for (boolean reject : new boolean[]{false, true}) {
+                Env e = new Env(100f);
+                e.sim.limit = 10;
+                e.eng.cfg.strategies = List.of(strat("tres", step(50, 40, 20), step(25, 40, 40), step(25, 40, 80)));
+                e.eng.cfg.strategy = "tres"; e.eng.cfg.oco = true; e.eng.cfg.qty = 8;
+                e.eng.market(true);
+                eq("stop y tres objetivos", 4, e.sim.activeCount());
+                if (reject) {
+                    e.sim.market = "REJECT";
+                    e.eng.lineButton("POS", "X");
+                    eq("rechazado: vuelven los tres objetivos", 4, e.sim.activeCount());
+                    e.sim.market = "FILL";
+                }
+                e.eng.cancelAndFlat();
+                eq("cerrada", 0, e.sim.account());
+                eq("sin órdenes sueltas", 0, e.sim.activeCount());
+            }
+        });
+
+        test("reducir la posición con una venta sin salidas: el stop se ajusta y no gira la posición", () -> {
+            Env e = openLong(8);
+            e.eng.optCoverMs = 0;
+            e.eng.cfg.qty = 3; e.eng.cfg.oco = false;
+            e.eng.market(false);
+            eq("quedan 5", 5, e.sim.account());
+            for (int i = 0; i < 3; i++) e.sim.price(100f);
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("stop de 5" + e.dump(), st != null && st.qty == 5);
+            e.sim.price(80f);
+            eq("al saltar, a 0", 0, e.sim.account());
+        });
+
+        test("máximo de contratos: si la cuenta se adelanta un momento al aviso de ejecución, no se cancela nada", () -> {
+            Env e = new Env(100f);
+            e.eng.optMaxQty = 8; e.eng.cfg.qty = 8;
+            e.eng.arm(true, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(98f, false, false, false);
+            e.sim.outside = 3;                             // la cuenta ya dice 3, y la orden aún no consta ejecutada
+            e.sim.price(99f);
+            check("la entrada sigue", e.sim.working(Enums$OrderType.LIMIT, true) != null);
+        });
+
+        test("con un cierre en marcha no se envían órdenes nuevas", () -> {
+            Env e = openLongTp(5, 0);
+            e.sim.slowCancel = true;
+            e.eng.lineButton("POS", "X");
+            e.eng.cfg.qty = 3;
+            e.eng.market(false);
+            eq("no sale", 5, e.sim.account());
+            e.sim.slowCancel = false; e.sim.deliverCancels();
+            eq("cerrada, no girada", 0, e.sim.account());
+            e.eng.cfg.qty = 1; e.eng.market(true);
+            eq("y después se puede operar", 1, e.sim.account());
+        });
+
+        test("cierre con una orden a mercado en camino: espera y cierra todo", () -> {
+            Env e = openLong(2);
+            e.sim.market = "SILENT";
+            e.eng.cfg.qty = 3; e.eng.market(true);
+            SimBroker.SimOrder o = e.sim.working(Enums$OrderType.MARKET, true);
+            e.sim.market = "FILL";
+            e.eng.lineButton("POS", "X");
+            eq("espera", 2, e.sim.account());
+            e.sim.fill(o, 3, 100f);
+            eq("cierra los 5", 0, e.sim.account());
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("cierre rechazado con entradas pendientes de ese lado: se quitan y se repite", () -> {
+            Env e = openLong(5);
+            e.eng.cfg.qty = 5;
+            e.eng.arm(false, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(110f, false, false, false);
+            e.sim.limit = 6;
+            e.eng.lineButton("POS", "X");
+            eq("cerrada", 0, e.sim.account());
+            check("primero lo rechazó", e.sim.rejected > 0);
+            eq("sin órdenes sueltas", 0, e.sim.activeCount());
+        });
+
+        test("stop rechazado por el máximo: se quita el objetivo y se vuelve a enviar", () -> {
+            Env e = openLongTp(5, 0);
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            e.sim.limit = 6;
+            e.sim.reject(st);
+            SimBroker.SimOrder n = e.sim.working(Enums$OrderType.STOP, false);
+            check("hay otro stop de 5 al mismo precio" + e.dump(), n != null && n != st && n.qty == 5 && n.stop.equals(st.stop));
+        });
+
+        test("stop rechazado sin nada que quitar: se avisa en rojo", () -> {
+            Env e = openLong(5);
+            e.sim.reject(e.sim.working(Enums$OrderType.STOP, false));
+            check("aviso: " + e.eng.notice(), e.eng.notice().contains("5"));
+        });
+
+        test("contratos en la cuenta que el panel no lleva: se avisa", () -> {
+            Env e = openLong(2);
+            e.eng.optExtMs = 0;
+            e.sim.outside = 3;
+            for (int i = 0; i < 3; i++) e.sim.price(100f);
+            check("aviso: " + e.eng.notice(), e.eng.notice().contains("+3"));
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("su stop sigue igual", st != null && st.qty == 2);
+        });
+
+        test("la salida que se está cancelando no se toma por una entrada; si se ejecuta, se avisa", () -> {
+            Env e = openLongTp(5, 0);
+            SimBroker.SimOrder tp = e.sim.working(Enums$OrderType.LIMIT, false);
+            e.sim.slowCancel = true;
+            e.sim.fill(e.sim.working(Enums$OrderType.STOP, false), 5, 90f);       // salta el stop; el objetivo aún no se ha quitado
+            e.sim.price(95f);
+            for (LineModel m : e.eng.lines()) check("sin línea de entrada: " + m.id, !m.id.startsWith("E"));
+            e.sim.fill(tp, 5, 110f);
+            eq("posición contraria", -5, e.sim.account());
+            check("aviso: " + e.eng.notice(), e.eng.notice().contains("-5"));
+        });
+
+        test("posición con stop y objetivo puestos por separado: no se recortan", () -> {
+            Env e = openLongTp(8, 0);
+            e.eng.optCoverMs = 0;
+            for (int i = 0; i < 4; i++) e.sim.price(100f);
+            eq("siguen los dos", 2, e.sim.activeCount());
+            e.eng.optExtMs = 0;
+            e.sim.closeOutside(3, false);
+            for (int i = 0; i < 4; i++) e.sim.price(100f);
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false), tp = e.sim.working(Enums$OrderType.LIMIT, false);
+            check("stop y objetivo de 5" + e.dump(), st != null && st.qty == 5 && tp != null && tp.qty == 5);
+        });
+
+        test("entrada cancelada a medias: lo que se ejecutó lleva su stop", () -> {
+            Env e = new Env(100f);
+            e.sim.partialEvents = false;
+            e.eng.cfg.qty = 8; e.eng.cfg.oco = true; e.eng.cfg.slOn = true; e.eng.cfg.slTicks = 40;
+            e.eng.arm(true, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(98f, false, false, false);
+            e.sim.fill(e.sim.orders.get(0), 3, 98f);
+            e.eng.cancelAll();
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("stop de 3" + e.dump(), st != null && st.qty == 3);
+        });
+
+        test("Cancelar con un cierre en camino no anula el cierre", () -> {
+            Env e = openLong(4);
+            e.sim.market = "SILENT";
+            e.eng.lineButton("POS", "X");
+            SimBroker.SimOrder o = e.sim.working(Enums$OrderType.MARKET, false);
+            e.eng.cancelAll();
+            check("el cierre sigue vivo", o != null && o.isActive());
+            e.sim.fill(o, 4, 100f);
+            eq("cerrada", 0, e.sim.account());
+        });
+
+        test("cierre rechazado porque una salida se ejecutó a la vez: se cierra lo que queda", () -> {
+            Env e = openLong(8);
+            e.sim.market = "SILENT";
+            e.eng.lineButton("POS", "X");
+            SimBroker.SimOrder o = e.sim.working(Enums$OrderType.MARKET, false);
+            e.sim.market = "FILL";
+            e.sim.position = 3;                            // 5 contratos cerrados por una salida
+            e.sim.reject(o);
+            eq("cerrada, no girada", 0, e.sim.account());
+        });
+
+        test("cancelar una LMT: si el aviso tarda, no se dice que el bróker no contesta", () -> {
+            Env e = new Env(100f);
+            e.eng.optAnswerMs = 0;
+            e.eng.cfg.qty = 5;
+            e.eng.arm(false, TradeEngine.Kind.LIMIT);
+            e.eng.chartClick(110f, false, false, false);
+            e.sim.price(100f);
+            e.sim.orders.get(0).state = "CANCELLED";      // ya cancelada; MotiveWave aún no ha avisado
+            e.sim.price(100f);
+            check("sin aviso falso: " + e.eng.notice(), !e.eng.notice().contains("5"));
+            for (int i = 0; i < 3; i++) e.sim.price(100f);
+            eq("y desaparece del gráfico", 0, e.eng.lines().size());
+        });
+
+        test("al recortar salidas no se quita un stop que hace falta", () -> {
+            Env e = openLong(4);                                            // +4 sin stop y con objetivo…
+            e.eng.lineButton("POS", "TP");
+            e.eng.chartClick(110f, false, false, false);
+            SimBroker.SimOrder s1 = e.sim.working(Enums$OrderType.STOP, false);
+            for (LineModel m : e.eng.lines()) if (m.id.startsWith("S")) { e.eng.lineButton(m.id, "X"); break; }
+            check("sin el primer stop", !s1.isActive());
+            e.eng.cfg.qty = 4; e.eng.market(true);                          // …y otros +4 con stop
+            e.eng.optExtMs = 0;
+            e.sim.closeOutside(4, false);
+            for (int i = 0; i < 4; i++) e.sim.price(100f);
+            SimBroker.SimOrder st = e.sim.working(Enums$OrderType.STOP, false);
+            check("el stop de 4 sigue" + e.dump(), st != null && st.qty == 4);
+        });
+
         System.out.println();
         System.out.println(passed + " comprobaciones correctas, " + failed + " fallidas");
         if (failed > 0) System.exit(1);
@@ -1556,6 +2114,24 @@ public final class EngineTest {
     /** Estrategia en ticks, sin riesgo ni break even. */
     private static Config.Strategy strat(String name, Config.Step... steps) {
         return new Config.Strategy(name, false, false, 0, false, false, 0, 0, List.of(steps));
+    }
+
+    /** Compra a mercado de q con stop en 90 y objetivo en 110, con ese máximo de contratos en la cuenta. */
+    private static Env openLongTp(int q, int limit) {
+        Env e = openLong(q);
+        e.eng.lineButton("POS", "TP");
+        e.eng.chartClick(110f, false, false, false);
+        e.sim.limit = limit;
+        return e;
+    }
+
+    /** Compra a mercado de q con stop a 40 ticks, ya ejecutada. */
+    private static Env openLong(int q) {
+        Env e = new Env(100f);
+        e.eng.cfg.qty = q; e.eng.cfg.oco = true; e.eng.cfg.slOn = true; e.eng.cfg.slTicks = 40;
+        e.eng.market(true);
+        e.sim.price(100f);
+        return e;
     }
 
     private static void sleep(long ms) {

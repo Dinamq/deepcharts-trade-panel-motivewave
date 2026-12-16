@@ -23,7 +23,27 @@ final class SimBroker {
 
     final double tick, pointValue;
     float last, bid, ask;
-    int position;
+    int position;                 // la que lleva MotiveWave para la estrategia (solo sus órdenes)
+    int outside;                  // contratos movidos por fuera del panel: posición de la cuenta = position + outside
+    /** Qué hace el bróker con las órdenes a mercado: "FILL", "REJECT" (las cancela) o "SILENT" (no contesta). */
+    String market = "FILL";
+    /** true = las cancelaciones se piden pero aún no llegan al bróker (la orden todavía se puede ejecutar). */
+    boolean slowCancel;
+    /**
+     * Máximo de contratos de la cuenta (0 = sin límite). Como el bróker de verdad, cuenta el peor caso: la
+     * posición si se ejecutaran a la vez la orden nueva y TODAS las que ya hay puestas de ese lado.
+     */
+    int limit;
+    int rejected;                 // órdenes rechazadas por el máximo
+
+    private boolean overLimit(SimOrder n) {
+        if (limit <= 0) return false;
+        int w = account(), side = n.buy ? 1 : -1;
+        for (SimOrder o : orders) if (o.isActive() && o != n && o.buy == n.buy) w += side * (o.qty - o.filled);
+        w += side * n.qty;
+        return w * side > limit;
+    }
+    int blockingCloses;           // veces que se ha usado closeAtMarket(): en MotiveWave para el hilo hasta 30 s
     float avg;
     double realized;
     double cash = 50000;
@@ -83,8 +103,27 @@ final class SimBroker {
             else if ((position > 0) != (before > 0)) avg = px;
         }
         log.add("FILL " + o);
-        engine.orderFilled(o);
+        if (o.isFilled() || partialEvents) engine.orderFilled(o);
         if (before != 0 && position == 0) engine.positionClosed();
+    }
+
+    /** false = como MotiveWave: no avisa de las ejecuciones parciales, solo cuando la orden se llena. */
+    boolean partialEvents = true;
+
+    /** Lo que cuenta MotiveWave: una orden ejecutada en parte no cuenta hasta que se llena o se cancela. */
+    private int counted() {
+        int n = position;
+        for (SimOrder o : orders) if (o.isActive()) n -= o.buy ? o.filled : -o.filled;
+        return n;
+    }
+
+    /** Posición real de la cuenta. */
+    int account() { return position + outside; }
+
+    /** Cierre de q contratos desde fuera del panel (botón de MotiveWave, DOM, otra aplicación). */
+    void closeOutside(int q, boolean cancelOrders) {
+        outside += position > 0 ? -q : q;
+        if (cancelOrders) for (SimOrder o : new ArrayList<>(orders)) cancel(o);
     }
 
     SimOrder working(Enums$OrderType type, boolean buy) {
@@ -119,7 +158,11 @@ final class SimBroker {
             o.state = "WORKING";
             orders.add(o);
             log.add("SUBMIT " + o);
-            if (o.type == Enums$OrderType.MARKET) fill(o, o.qty, o.buy ? ask : bid);
+            if (overLimit(o)) { rejected++; reject(o); return; }
+            if (o.type == Enums$OrderType.MARKET) {
+                if ("REJECT".equals(market)) reject(o);
+                else if (!"SILENT".equals(market)) fill(o, o.qty, o.buy ? ask : bid);
+            }
             return;
         }
         if (!o.isActive()) return;
@@ -138,6 +181,9 @@ final class SimBroker {
         engine.orderRejected(o);
     }
 
+    /** Con slowCancel: llegan por fin al bróker las cancelaciones pedidas. */
+    void deliverCancels() { for (SimOrder o : new ArrayList<>(orders)) if (o.cancelAsked) cancel(o); }
+
     private void cancel(SimOrder o) {
         if (!o.isActive()) return;
         o.state = "CANCELLED";
@@ -149,7 +195,10 @@ final class SimBroker {
         return (proxy, m, a) -> {
             switch (m.getName()) {
                 case "getInstrument": return instrument;
-                case "getPosition": return position;
+                case "getPosition": return counted();
+                case "getAccountPosition": return account();
+                case "getAccountAvgEntryPrice": return account() == 0 ? 0f : avg;
+                case "supportsHedging": return false;
                 case "getAvgEntryPrice": return avg;
                 case "getUnrealizedPnL": return (double) ((last - avg) * position * pointValue);
                 case "getTotalRealizedPnL": case "getRealizedPnL": return realized;
@@ -161,10 +210,12 @@ final class SimBroker {
                 case "createStopOrder": return create(Enums$OrderType.STOP, a);
                 case "submitOrders": for (Object o : flat(a)) submit((SimOrder) o); return null;
                 case "cancelOrders":
+                    if (slowCancel) { for (Object o : a == null || a.length == 0 ? new ArrayList<Object>(orders) : flat(a)) if (((SimOrder) o).isActive()) ((SimOrder) o).cancelAsked = true; return null; }
                     if (a == null || a.length == 0) { for (SimOrder o : new ArrayList<>(orders)) cancel(o); }
                     else for (Object o : flat(a)) cancel((SimOrder) o);
                     return null;
                 case "closeAtMarket": {
+                    blockingCloses++;
                     if (position == 0) return null;
                     SimOrder o = new SimOrder();
                     o.type = Enums$OrderType.MARKET; o.buy = position < 0; o.qty = Math.abs(position);
@@ -220,7 +271,7 @@ final class SimBroker {
     final class SimOrder implements Order {
         String id; String state = "NEW";
         Enums$OrderType type; boolean buy; int qty; int filled; float avgFill;
-        Float limit, stop, adjLimit, adjStop; int adjQty; Enums$TIF tif = Enums$TIF.DAY;
+        Float limit, stop, adjLimit, adjStop; int adjQty; boolean cancelAsked; Enums$TIF tif = Enums$TIF.DAY;
 
         @Override public String toString() {
             return (buy ? "BUY " : "SELL ") + qty + " " + type + (limit != null ? " lmt " + limit : "") + (stop != null ? " stp " + stop : "") + " [" + state + " " + filled + "]";

@@ -322,7 +322,7 @@ final class PanelWindow {
 
     private void bind(TradeEngine e) {
         engine = e;
-        if (e.symbol() != null) LAST_BY_SYMBOL.put(e.symbol(), e);
+        TradePanelStrategy.chosen(e);     // los gráficos de este activo pasan a mostrar y operar esta cuenta
         load(e.cfg);
         refresh();
     }
@@ -579,9 +579,6 @@ final class PanelWindow {
     //  estrategias Multi (como en DeepCharts: ajustes -> nueva estrategia -> añadir brackets -> guardar)
     // ------------------------------------------------------------------
 
-    /** Última cuenta mostrada de cada activo: al elegir el activo arriba, el panel vuelve a ella (solo hilo JavaFX). */
-    private static final java.util.Map<String, TradeEngine> LAST_BY_SYMBOL = new java.util.HashMap<>();
-
     /**
      * Un elemento por activo, en el orden de la lista: el actual si es de ese activo; si no, el último que se
      * mostró de ese activo (si sigue en la lista); si no, el primero.
@@ -617,7 +614,7 @@ final class PanelWindow {
         ContextMenu menu = new ContextMenu();
         menu.getStyleClass().add("tp-menu");
         java.util.List<TradeEngine> all = TradePanelStrategy.activeEngines();
-        java.util.List<TradeEngine> list = onePerSymbol(all, TradeEngine::symbol, engine, LAST_BY_SYMBOL);
+        java.util.List<TradeEngine> list = onePerSymbol(all, TradeEngine::symbol, engine, TradePanelStrategy.chosenMap());
         for (TradeEngine e : list) {
             int n = sameSymbol(all, TradeEngine::symbol, e.symbol()).size();
             String name = e.symbol() + (n > 1 ? "  ·  " + n + T.t(" cuentas") : "");

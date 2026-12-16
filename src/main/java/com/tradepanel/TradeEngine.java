@@ -75,6 +75,14 @@ final class TradeEngine {
     volatile int optStpLmtOffset = 2;    // STP LMT: ticks del límite más allá del stop
     volatile boolean optRiskExact = true; // modo Risk: el stop se ajusta al precio donde se arriesga justo el importe
     volatile int optMaxPerSec = 5;       // protección: órdenes de entrada por segundo
+    volatile int optMaxQty = 0;          // protección: máximo de contratos de un lado (posición + entradas pendientes), 0 = sin límite
+    volatile long optExtMs = 5000;       // tiempo que la cuenta tiene que llevar con menos contratos que el panel para darlo por cerrado fuera
+    volatile long optAnswerMs = 5000;    // plazo para que el bróker conteste a una orden a mercado
+    volatile long optCoverMs = 2000;     // tiempo que las salidas tienen que llevar cubriendo de más para recortarlas
+    volatile long optCancelMs = 2000;    // el cierre espera como mucho esto a que se cancelen las órdenes que estorban
+    volatile long optOverMs = 1500;      // tiempo que la CUENTA tiene que llevar pasada del máximo para cancelar entradas
+    volatile long optPartMs = 500;       // una orden ejecutada solo en parte se protege pasado este tiempo
+    volatile boolean optAcctMode = false; // ajuste de MotiveWave "usar la posición de la cuenta": getPosition() ya es la de la cuenta
     volatile boolean optEntryGtc = false;
     volatile boolean optModClick = false; // Ctrl+clic = comprar, Shift+clic = vender, +Alt = a mercado
     // etiquetas (por defecto como DeepCharts: la posición con su P/L y cada SL/TP con su importe en dinero)
@@ -105,7 +113,30 @@ final class TradeEngine {
     private final List<Bracket> brackets = new ArrayList<>();
     private final List<PendingPx> pendingPx = new ArrayList<>();
     private final List<Order> engineCancels = new ArrayList<>();
+    private final java.util.Map<Object, Long> leavingAt = new java.util.HashMap<>();   // desde cuándo se espera que el bróker la quite
     private final Deque<Long> submitTimes = new ArrayDeque<>();
+    // ---- posición: lo que lleva MotiveWave para la estrategia frente a lo que hay de verdad en la cuenta ----
+    private int extOff;                 // contratos que MotiveWave cuenta y ya se cerraron por fuera del panel
+    private boolean acctSeen;           // la cuenta ha dado alguna vez una posición: su dato vale
+    private long mismatchAt;            // desde cuándo no cuadran (0 = cuadran)
+    private long mismatchKey;
+    private long extraAt;               // desde cuándo la cuenta tiene contratos que el panel no lleva
+    private int extraKey, extraTold;    // cuántos, y de cuántos se ha avisado ya
+    private long closeEventAt;          // MotiveWave avisó de "posición cerrada" y aún no cuadra (0 = no)
+    private long lastCheckAt;           // último contraste con la cuenta (un hueco largo = sin precios: se empieza de nuevo)
+    private Order closing;              // cierre a mercado enviado y sin contestar, o null
+    private long closingAt;
+    private int closingPos;             // posición que había al enviar el cierre (para notar si ha quedado girada)
+    private final List<Order> closeWait = new ArrayList<>();   // cancelaciones que el cierre espera antes de enviarse
+    private long closeWaitAt;           // desde cuándo las espera (0 = no hay cierre esperando)
+    private final List<Order> flatOrders = new ArrayList<>();   // entradas que Flat ha pedido cancelar
+    private boolean flatFill;           // alguna se ha ejecutado antes de cancelarse: hay que cerrarla
+    private boolean closeRetried;       // el cierre ya se ha repetido una vez quitando las entradas pendientes
+    private final List<Held> held = new ArrayList<>();          // objetivos retirados para cerrar: vuelven si el cierre falla
+    private final List<StopRetry> stopRetry = new ArrayList<>();
+    private long coverAt;               // desde cuándo las salidas cubren más contratos de los que hay (0 = cuadran)
+    private final long[] overAt = new long[2];                  // desde cuándo la cuenta se pasa del máximo (compra, venta)
+    private volatile boolean hedgeBusy; // cierre de una cuenta con cobertura en marcha (en su propio hilo)
     private Armed armed;
     private Pick pick;              // SL/TP manual pendiente de fijar en el gráfico
     private Float hover;
@@ -151,7 +182,10 @@ final class TradeEngine {
     private final boolean persist;
     private boolean dirty;
 
-    TradeEngine() { this.exec = null; this.persist = true; cfg.load(); }
+    /** Cada motor numera sus líneas en su propio tramo: un clic nunca vale para la orden de otra cuenta. */
+    private static final java.util.concurrent.atomic.AtomicInteger ENGINE_NO = new java.util.concurrent.atomic.AtomicInteger();
+
+    TradeEngine() { this.exec = null; this.persist = true; this.serial = (ENGINE_NO.getAndIncrement() % 2000) * 1_000_000; cfg.load(); }
 
     /** Para pruebas: con un ejecutor directo el motor es síncrono y determinista (y no toca preferencias). */
     TradeEngine(Executor direct) { this.exec = direct; this.persist = false; }
@@ -171,8 +205,10 @@ final class TradeEngine {
         Object group;             // salidas agrupadas (mismo precio, se mueven/cancelan juntas); null = suelta
         long joinSeq;             // orden de llegada al grupo (pila: la última en unirse es la primera en salir)
         int filledSeen;
+        long partAt;              // desde cuándo tiene una ejecución parcial sin contar (0 = no)
         // estrategia de salida
         int no;                   // número en la etiqueta (SL2, TP1…); 0 = sin número
+        boolean retried;          // stop rechazado por el bróker que ya se ha vuelto a enviar una vez
         boolean dropped;          // cancelado a mano: no vuelve aunque cambie la cantidad
         double offPct;            // distancia a la entrada en % del precio (Offset Type = Percent); 0 = usa offset
         boolean trail;            // stop tipo Trail: sigue al precio a su distancia
@@ -217,6 +253,12 @@ final class TradeEngine {
         long lastTrailMs;
         Object link;              // grupo "Enlazar órdenes pendientes"
         int num;                  // número visible (1, 2, 3…): el menor libre al crearse; lo comparten entrada, SL y TP
+        boolean acked;            // el bróker llegó a tenerla puesta
+        long goneAt;              // desde cuándo ha dejado de estar activa sin aviso de MotiveWave
+        long sentAt;              // cuándo se envió la entrada (0 = no la envió el panel)
+        boolean lost;             // el bróker no ha contestado a la entrada: no cuenta, pero si se ejecuta lleva sus salidas
+        long partAt;              // desde cuándo tiene una ejecución parcial sin contar (0 = no)
+        boolean maxCut;           // entrada cancelada por superar el máximo de contratos (ya no cuenta)
         double riskPer = Double.NaN;  // riesgo inicial por contrato (dinero): lo que perdía cada contrato con sus stops al ejecutarse
         Bracket(int serial, boolean buy, int qty) { this.serial = serial; this.buy = buy; this.qty = qty; }
         boolean entryPending() { return synth || (entry != null && !entryDone); }
@@ -244,6 +286,17 @@ final class TradeEngine {
         Pick(String id, boolean stop) { this.id = id; this.stop = stop; }
     }
 
+    /** Stop rechazado que se vuelve a enviar en cuanto se cancelen los objetivos que ocupaban su sitio. */
+    private static final class StopRetry {
+        final Bracket b; final Leg l; final long at; final List<Order> wait;
+        StopRetry(Bracket b, Leg l, long at, List<Order> wait) { this.b = b; this.l = l; this.at = at; this.wait = wait; }
+    }
+
+    private static final class Held {
+        final Bracket b; final Leg l;
+        Held(Bracket b, Leg l) { this.b = b; this.l = l; }
+    }
+
     private static final class PendingPx {
         final Order o; final float px;
         PendingPx(Order o, float px) { this.o = o; this.px = px; }
@@ -262,9 +315,14 @@ final class TradeEngine {
         // cada activo con sus ajustes (cantidad, SL/TP, BE...): se cargan al activarse en él
         if (persist && sym != null && !Config.instrumentKey(sym).equals(cfg.key())) cfg.load(sym);
         run(() -> {
+            // contexto nuevo: la posición se vuelve a contrastar con la cuenta desde cero
+            extOff = 0; mismatchAt = 0; closeEventAt = 0; closing = null;
+            closeWait.clear(); closeWaitAt = 0; held.clear(); stopRetry.clear(); flatOrders.clear(); flatFill = false; coverAt = 0; overAt[0] = overAt[1] = 0;
+            extraAt = 0; extraKey = extraTold = 0;
+            logBrokerLimit(acct);
             // activado otra vez con otro activo: las órdenes del anterior no son de este gráfico
             if (sym != null && boundSymbol != null && !boundSymbol.equals(sym)) {
-                brackets.clear(); pendingPx.clear(); engineCancels.clear();
+                brackets.clear(); pendingPx.clear(); engineCancels.clear(); leavingAt.clear();
                 armed = null; pick = null; hover = null; splitB = null;
             }
             if (sym != null) boundSymbol = sym;
@@ -274,8 +332,9 @@ final class TradeEngine {
             Object prev = boundAccount;
             if (acct != null && prev != null && prev != acct && !prev.equals(acct)) {
                 // activada con otra cuenta: lo de la anterior ni se muestra ni se gestiona (sus órdenes siguen en el bróker)
-                brackets.clear(); pendingPx.clear(); engineCancels.clear();
+                brackets.clear(); pendingPx.clear(); engineCancels.clear(); leavingAt.clear();
                 armed = null; pick = null; hover = null; splitB = null;
+                acctSeen = false;
                 setStatus(T.t("Cuenta cambiada a ") + (name != null ? name : "?") + T.t(": las órdenes de la otra cuenta ya no se muestran aquí"));
             }
             if (acct != null) boundAccount = acct;
@@ -335,6 +394,8 @@ final class TradeEngine {
         // shutdownNow descarta lo que estaba en cola: sus marcas de "ya encolado" no pueden quedarse puestas
         hoverQueued.set(false);
         tickQueued.set(false);
+        dragQueued.set(false);
+        splitQueued.set(false);
     }
 
     private synchronized Executor executor() {
@@ -416,34 +477,565 @@ final class TradeEngine {
         run(() -> {
             OrderContext c = need(); if (c == null) return;
             armed = null; pick = null;
-            c.cancelOrders();
-            brackets.clear();
-            pendingPx.clear();
+            cancelEverything(c);
             setStatus(T.t("Órdenes pendientes canceladas"));
         });
+    }
+
+    /**
+     * Pide cancelar todas las órdenes. Los brackets NO se olvidan aquí: se van al confirmar el bróker cada
+     * cancelación. Así, una entrada que se ejecute justo antes de cancelarse sigue teniendo su stop.
+     */
+    private void cancelEverything(OrderContext c) {
+        dropSynths();
+        List<Order> out = new ArrayList<>();
+        for (Order o : activeOrders(c)) if (preOf(o) == null && !same(o, closing)) out.add(o);    // el stop adelantado se quita al cancelarse su entrada, no antes
+        if (!out.isEmpty()) c.cancelOrders(out);
+        pendingPx.clear();
+        for (Bracket b : new ArrayList<>(brackets)) cleanup(b);
+    }
+
+    private void dropSynths() {
+        for (Bracket b : new ArrayList<>(brackets)) if (b.synth) { b.synth = false; b.link = null; cleanup(b); }
     }
 
     void cancelAndFlat() {
         run(() -> {
             OrderContext c = need(); if (c == null) return;
             armed = null; pick = null;
-            c.cancelOrders();
-            brackets.clear();
-            pendingPx.clear();
-            if (c.getPosition() != 0) c.closeAtMarket();
-            setStatus(T.t("FLAT: órdenes canceladas y posición cerrada"));
+            flatOrders.clear(); flatFill = false;
+            for (Bracket b : brackets) if (b.entry != null && b.entryPending() && b.entry.isActive()) flatOrders.add(b.entry);
+            if (pos(c) == 0) { cancelEverything(c); setStatus(T.t("FLAT: órdenes canceladas y posición cerrada")); return; }
+            // los stops de la posición se quedan hasta que el bróker confirme el cierre (entonces se cancelan
+            // solos): si lo rechaza, la posición no se queda sin protección
+            dropSynths();
+            List<Order> cancel = new ArrayList<>();
+            for (Order o : activeOrders(c)) {
+                if (same(o, closing)) continue;
+                Bracket lb = byLeg(o);
+                if ((lb == null || lb.liveQty <= 0) && preOf(o) == null) cancel.add(o);
+            }
+            closeNow(c, cancel);
+            if (pos(c) == 0) setStatus(T.t("FLAT: órdenes canceladas y posición cerrada"));
         });
     }
+
+    // ------------------------------------------------------------------
+    //  posición real y cierre
+    // ------------------------------------------------------------------
+
+    /**
+     * Posición que lleva el panel. MotiveWave cuenta solo las órdenes de la estrategia y solo cuando se ejecutan
+     * del todo: aquí se suma lo ejecutado en parte y se resta lo que se haya cerrado por fuera del panel.
+     */
+    private int pos(OrderContext c) {
+        int p = c.getPosition();
+        return optAcctMode ? p : p - extOff + partials(c);
+    }
+
+    /** Contratos (con signo) ya ejecutados de órdenes que siguen vivas: MotiveWave aún no los cuenta. */
+    private static int partials(OrderContext c) {
+        int n = 0;
+        for (Order o : activeOrders(c)) { int f = o.getFilled(); if (f > 0) n += o.isBuy() ? f : -f; }
+        return n;
+    }
+
+    /** Posición de la cuenta en este activo, o null si no se sabe (o si nunca ha dado ninguna: puede que no la dé). */
+    private Integer acctPos(OrderContext c) {
+        try {
+            int a = c.getAccountPosition();
+            if (a != 0) acctSeen = true;
+            return acctSeen ? a : null;
+        } catch (Throwable t) { return null; }
+    }
+
+    private float avg(OrderContext c) {
+        float v = c.getAvgEntryPrice();
+        if (optAcctMode || (extOff == 0 && v > 0)) return v;
+        int p = pos(c);
+        if (p == 0) return v;
+        try { float a = c.getAccountAvgEntryPrice(); if (a > 0) return a; } catch (Throwable ignore) { }
+        for (Bracket b : brackets) if (b.buy == p > 0 && b.liveQty > 0 && !Float.isNaN(b.ref)) return b.ref;
+        return v;
+    }
+
+    private double openPnl(OrderContext c) {
+        int p = pos(c);
+        return p == c.getPosition() ? c.getUnrealizedPnL() : p == 0 ? 0 : pnl(c, avg(c), last(c), p);
+    }
+
+    /**
+     * Cierra la posición a mercado. No se usa el closeAtMarket() de MotiveWave: para el hilo hasta 30 segundos si
+     * el bróker rechaza el cierre o no contesta, y los clics que se dan mientras tanto salen todos después.
+     * Solo hay un cierre en camino a la vez, y nunca por más contratos de los que tiene la cuenta.
+     */
+    private void closeNow(OrderContext c, List<Order> cancelFirst) { closeNow(c, cancelFirst, false); }
+
+    private void closeNow(OrderContext c, List<Order> cancelFirst, boolean retry) {
+        // lo que se pide cancelar (las entradas, en Flat) se cancela siempre, aunque ya haya un cierre en camino
+        if (closeBusy()) {
+            if (!cancelFirst.isEmpty()) c.cancelOrders(cancelFirst);
+            setStatus(T.t("Ya hay un cierre enviado: esperando la respuesta del bróker"));
+            return;
+        }
+        if (!retry) closeRetried = false;
+        boolean ok = closeQty(c) > 0, hedge = false;
+        try { hedge = c.supportsHedging(); } catch (Throwable ignore) { }
+        if (!ok || hedge) {
+            if (!cancelFirst.isEmpty()) c.cancelOrders(cancelFirst);
+            if (!ok) return;
+            setStatus(T.t("Cerrando posición a mercado"));
+            // con cobertura, el cierre tiene que llevar la referencia de cada posición: lo hace MotiveWave, fuera de este hilo
+            hedgeBusy = true;
+            Thread t = new Thread(() -> { try { c.closeAtMarket(); } catch (Throwable ignore) { } finally { hedgeBusy = false; } }, "tradepanel-close");
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
+        // El bróker mira el máximo de contratos como si se fuera a ejecutar TODO lo que hay puesto: con +8, su stop de 8
+        // y su objetivo de 8, otra venta de 8 sería un corto de 16, y la rechaza aunque sea un cierre. Por eso se quitan
+        // antes los objetivos. El stop se queda: stop + cierre nunca suman más que la propia posición.
+        boolean lng = pos(c) > 0;
+        if (cover(lng) > Math.abs(pos(c))) {
+            // con entradas contrarias a la vez (p. ej. +8 y -3) las dos tienen salidas: quedan solo las de lo que hay abierto
+            shrink(c, !lng, 0);
+            shrink(c, lng, Math.abs(pos(c)));
+        }
+        held.clear();
+        closeWait.clear();
+        List<Order> out = new ArrayList<>(cancelFirst);
+        for (Bracket b : brackets) {
+            if (b.buy != lng || b.liveQty <= 0) continue;
+            for (Leg l : b.tps) {
+                if (!l.live() || l.order.getType() == Enums$OrderType.MARKET) continue;
+                held.add(new Held(b, l));
+                engineCancels.add(l.order);
+                out.add(l.order);
+            }
+        }
+        setStatus(T.t("Cerrando posición a mercado"));
+        closeWait.addAll(out);
+        for (Bracket b : brackets) {
+            if (b.entry == null || b.lost || !b.entry.isActive()) continue;
+            boolean going = removeSame(new ArrayList<>(cancelFirst), b.entry);
+            // una orden a mercado que va de camino cambia lo que hay que cerrar: se espera a saber cómo queda
+            if (!going && b.entry.getType() == Enums$OrderType.MARKET) closeWait.add(b.entry);
+            if (going) for (Leg l : b.legs()) if (l.pre && l.live()) closeWait.add(l.order);     // se va detrás de su entrada
+        }
+        closeWaitAt = System.currentTimeMillis();
+        if (!out.isEmpty()) c.cancelOrders(out);
+        closeStep(c);
+    }
+
+    /** ¿Hay un cierre preparándose o esperando al bróker? */
+    private boolean closeBusy() { return closing != null || closeWaitAt > 0 || hedgeBusy; }
+
+    /** Entrada pendiente a la que pertenece ese stop adelantado (modo Server), o null. */
+    private Bracket preOf(Order o) {
+        Bracket b = byLeg(o);
+        if (b == null || b.liveQty > 0 || !b.entryPending() || b.entry == null || !b.entry.isActive()) return null;
+        Leg l = legOf(b, o);
+        return l != null && l.pre ? b : null;
+    }
+
+    /** ¿Ha terminado esa orden y el panel ya ha contado lo que se ejecutó de ella? */
+    private boolean settled(Order o) {
+        if (o.isActive()) return false;
+        if (!o.isFilled()) return true;
+        Bracket b = byEntry(o);
+        return b != null ? b.entryDone : byLeg(o) == null;
+    }
+
+    /** Flat: si una entrada se ejecuta justo mientras se cancelaba, lo que haya abierto se cierra también. */
+    private void flatStep(OrderContext c) {
+        if (c == null || flatOrders.isEmpty() && !flatFill) return;
+        for (Iterator<Order> it = flatOrders.iterator(); it.hasNext();) {
+            Order o = it.next();
+            if (!settled(o)) continue;
+            if (filled(o) > 0) flatFill = true;
+            it.remove();
+        }
+        if (!flatFill || closeBusy()) return;
+        int p = pos(c);
+        Integer a = optAcctMode ? null : acctPos(c);
+        if (p != 0 && a != null && (a == 0 || (a > 0) != (p > 0))) return;     // la cuenta aún no lo refleja: se espera
+        flatFill = false;
+        if (p != 0) closeNow(c, new ArrayList<>(flatOrders));
+    }
+
+    /** Cuántos contratos hay que cerrar; 0 si no se puede o no hay nada (el motivo queda en el estado). */
+    private int closeQty(OrderContext c) {
+        int p = pos(c);
+        if (p == 0) return 0;
+        int q = Math.abs(p);
+        Integer a = optAcctMode ? null : acctPos(c);
+        if (a != null) {
+            if (a == 0 || (a > 0) != (p > 0)) {
+                // las salidas no se tocan aquí: si es un retraso del bróker, siguen protegiendo (si no, checkAccount las quita)
+                setStatus(T.t("ATENCIÓN: cierre NO enviado: la cuenta no tiene ahora esta posición. Si la has cerrado por fuera, el panel se pondrá a cero en unos segundos"));
+                return 0;
+            }
+            q = Math.min(q, Math.abs(a));
+        }
+        return q;
+    }
+
+    /** Envía el cierre en cuanto se han cancelado las órdenes que estorbaban (o si tardan demasiado). */
+    private void closeStep(OrderContext c) {
+        if (closeWaitAt == 0 || c == null) return;
+        closeWait.removeIf(this::settled);
+        if (!closeWait.isEmpty() && System.currentTimeMillis() - closeWaitAt < optCancelMs) return;
+        closeWait.clear();
+        closeWaitAt = 0;
+        int p = pos(c);
+        if (p == 0) { closeAll(c); setStatus(T.t("Posición cerrada")); return; }    // se cerró sola entretanto (objetivo o stop)
+        int q = closeQty(c);
+        if (q <= 0) { restoreHeld(c); return; }
+        Order o = c.createMarketOrder(p > 0 ? Enums$OrderAction.SELL : Enums$OrderAction.BUY, q);
+        closing = o; closingAt = System.currentTimeMillis(); closingPos = p;
+        try { c.submitOrders(o); }
+        catch (RuntimeException e) { closing = null; restoreHeld(c); throw e; }
+    }
+
+    /**
+     * El bróker ha rechazado un stop (lo más probable, por el máximo de contratos: suma todo lo que hay puesto de ese
+     * lado). El stop va antes que los objetivos: se quitan estos y se vuelve a enviar una vez. Si tampoco, se avisa.
+     */
+    private void stopRejected(Bracket b, Leg l, float px) {
+        OrderContext c = ctx;
+        if (c == null) return;
+        if (b.liveQty <= 0) {
+            // stop adelantado (modo Server) de una entrada que sigue pendiente: queda interno y sale al ejecutarse
+            if (!b.entryPending()) return;
+            l.planned = true; l.dropped = false;
+            if (!Float.isNaN(px)) l.price = px;
+            setStatus(T.t("ATENCIÓN: el bróker NO admite el stop por adelantado: queda interno y se enviará al ejecutarse la entrada"));
+            return;
+        }
+        List<Order> out = new ArrayList<>();
+        if (!l.retried && closing == null && closeWaitAt == 0) {
+            for (Bracket t : brackets) {
+                if (t.buy != b.buy) continue;
+                for (Leg tl : t.tps) {
+                    if (!tl.live() || tl.order.getType() != Enums$OrderType.LIMIT) continue;
+                    engineCancels.add(tl.order);
+                    out.add(tl.order);
+                    tl.planned = false; tl.dropped = true;
+                }
+            }
+        }
+        if (out.isEmpty()) {
+            setStatus(String.format(T.t("ATENCIÓN: el bróker ha RECHAZADO el stop: hay %d contratos SIN stop"), b.liveQty));
+            return;
+        }
+        l.retried = true;
+        l.planned = true; l.dropped = false;
+        if (!Float.isNaN(px)) l.price = px;
+        if (!brackets.contains(b)) brackets.add(b);
+        stopRetry.add(new StopRetry(b, l, System.currentTimeMillis(), out));
+        setStatus(T.t("ATENCIÓN: el bróker ha RECHAZADO el stop: se quitan los objetivos para hacerle sitio y se vuelve a enviar"));
+        c.cancelOrders(out);
+        retryStops(c);
+    }
+
+    private void retryStops(OrderContext c) {
+        if (stopRetry.isEmpty() || c == null) return;
+        for (StopRetry r : new ArrayList<>(stopRetry)) {
+            r.wait.removeIf(o -> !o.isActive());
+            if (!r.wait.isEmpty() && System.currentTimeMillis() - r.at < optCancelMs) continue;
+            if (!stopRetry.remove(r)) continue;
+            Bracket b = r.b; Leg l = r.l;
+            if (b.liveQty <= 0 || l.live() || !l.planned || pos(c) == 0) continue;
+            if (!brackets.contains(b)) brackets.add(b);
+            if (b.multi) { syncMulti(c, b); continue; }
+            l.filledSeen = 0; l.pre = false;
+            l.order = c.createStopOrder(exitAction(b), Enums$TIF.GTC, b.liveQty, l.price);
+            c.submitOrders(l.order);
+        }
+    }
+
+    /** El cierre no ha salido: los objetivos que se retiraron para cerrar vuelven a su sitio. */
+    private void restoreHeld(OrderContext c) {
+        List<Held> back = new ArrayList<>(held);
+        held.clear();
+        if (c == null || pos(c) == 0) return;
+        Set<Bracket> multi = new java.util.LinkedHashSet<>();
+        for (Held h : back) {
+            Bracket b = h.b; Leg l = h.l;
+            if (b.liveQty <= 0 || !l.planned || !l.resolved() || l.live()) continue;
+            if (!brackets.contains(b)) brackets.add(b);
+            if (b.multi) { multi.add(b); continue; }
+            l.filledSeen = 0; l.pre = false;
+            l.order = c.createLimitOrder(exitAction(b), Enums$TIF.GTC, b.liveQty, l.price);
+            c.submitOrders(l.order);
+        }
+        for (Bracket b : multi) syncMulti(c, b);
+    }
+
+    /** ¿Se ha retirado esta salida para cerrar la posición? (mientras tanto no se vuelve a crear). */
+    private boolean isHeld(Leg l) { for (Held h : held) if (h.l == l) return true; return false; }
+
+    /**
+     * Las salidas no pueden cerrar más contratos de los que hay: si se ha reducido la posición con una orden suelta,
+     * al saltar un stop de la cantidad de antes la posición quedaría girada. Se recortan a lo que queda.
+     */
+    private void checkCover(OrderContext c) {
+        int p = pos(c), lng = cover(true), sht = cover(false);
+        // una entrada contraria con sus propias salidas ya compensa esa parte (son dos operaciones a la vez)
+        int over = p > 0 ? lng - sht - p : p < 0 ? sht - lng + p : 0;
+        boolean side = p > 0;                   // lado cuyas salidas sobran
+        if (over < 0 && (p > 0 ? lng >= p : sht >= -p)) { over = -over; side = !side; }    // las de la contraria: ampliarían la posición
+        if (over <= 0 || closing != null || closeWaitAt > 0) { coverAt = 0; return; }
+        long now = System.currentTimeMillis();
+        if (coverAt == 0) { coverAt = now; return; }
+        if (now - coverAt < optCoverMs) return;
+        coverAt = 0;
+        int keep = Math.max(0, (side ? lng : sht) - over);
+        shrink(c, side, keep);
+        setStatus(String.format(T.t("Posición reducida: sus salidas se han ajustado a %d"), keep));
+    }
+
+    /** Máximo de contratos de un lado que MotiveWave ha recibido del bróker para esta cuenta, o 0 si no lo da. */
+    private static int brokerLimit(Object acct, boolean buy) {
+        if (acct == null) return 0;
+        try {
+            Object v = acct.getClass().getMethod(buy ? "getBuyLimit" : "getSellLimit").invoke(acct);
+            return v instanceof Number ? Math.max(0, ((Number) v).intValue()) : 0;
+        } catch (Throwable t) { return 0; }
+    }
+
+    private void logBrokerLimit(Object acct) {
+        Host h = host;
+        if (h != null && acct != null) h.log("límite de contratos que da el bróker: compra " + brokerLimit(acct, true) + " · venta " + brokerLimit(acct, false)
+            + " (0 = no lo da) · máximo del panel " + optMaxQty);
+    }
+
+    /** La cuenta ya no tiene la posición que lleva el panel: se da por cerrada y se quitan sus salidas. */
+    private void closedOutside(OrderContext c, int p) {
+        extOff += p;
+        mismatchAt = 0;
+        closeAll(c);
+        setStatus(T.t("ATENCIÓN: la posición se ha cerrado por fuera del panel. El panel queda a cero y ha quitado sus órdenes de salida"));
+    }
+
+    /** El cierre no ha salido: la posición sigue abierta. */
+    private void closeFailed(Order o) {
+        closing = null;
+        OrderContext c = ctx;
+        if (c != null && pos(c) == 0) { closeAll(c); setStatus(T.t("Posición cerrada")); return; }    // se cerró sola entretanto
+        if (c != null && !closeRetried && pos(c) != 0) {
+            // lo que aún ocupa sitio de ese lado son entradas pendientes: se ha pedido cerrar, así que se quitan y se repite
+            boolean lng = pos(c) > 0;
+            List<Order> out = new ArrayList<>();
+            for (Order x : activeOrders(c)) {
+                if (x.isBuy() == lng || same(x, o) || x.getType() == Enums$OrderType.MARKET) continue;
+                Bracket pre = preOf(x);
+                if (pre != null) { if (!removeSame(new ArrayList<>(out), pre.entry)) out.add(pre.entry); continue; }
+                Bracket lb = byLeg(x);
+                if (lb == null || lb.liveQty <= 0) out.add(x);
+            }
+            // una salida se ejecutó mientras el cierre iba de camino: se cierra lo que queda
+            boolean less = lng == closingPos > 0 && Math.abs(pos(c)) < Math.abs(closingPos);
+            if (!out.isEmpty() || less) {
+                List<Held> keep = new ArrayList<>(held);
+                closeRetried = true;
+                closeNow(c, out, true);
+                for (Held h : keep) if (!isHeld(h.l)) held.add(h);
+                if (closing == null && closeWaitAt == 0 && pos(c) != 0) restoreHeld(c);
+                if (!out.isEmpty()) setStatus(T.t("ATENCIÓN: cierre RECHAZADO con entradas pendientes puestas: se quitan y se vuelve a cerrar") + rejectReason(o));
+                return;
+            }
+        }
+        restoreHeld(ctx);
+        setStatus(T.t("ATENCIÓN: el bróker ha RECHAZADO el cierre. La posición sigue abierta") + rejectReason(o)
+            + T.t(" · Prueba con Cancel and Flat o con el botón de cerrar de MotiveWave"));
+    }
+
+    /** Motivo que dio el bróker (" · …"), o "". El SDK no lo da: se lee de la orden interna de MotiveWave. */
+    private static String rejectReason(Order o) {
+        try {
+            for (Method m : o.getClass().getMethods()) {
+                if (m.getParameterCount() != 0 || !"com.motivewave.platform.databean.MWOrder".equals(m.getReturnType().getName())) continue;
+                Object mw = m.invoke(o);
+                Object v = mw == null ? null : mw.getClass().getMethod("getRejectReason").invoke(mw);
+                return v instanceof String && !((String) v).isBlank() ? " · " + ((String) v).trim() : "";
+            }
+        } catch (Throwable ignore) { }
+        return "";
+    }
+
+    /**
+     * Contrasta la posición con la de la cuenta. Si la cuenta lleva un rato con menos contratos, es que se han
+     * cerrado por fuera del panel (botón de MotiveWave, DOM, otra aplicación): MotiveWave no avisa de eso.
+     */
+    private void checkAccount(OrderContext c) {
+        long now = System.currentTimeMillis();
+        int p = pos(c);
+        if (closeEventAt > 0) {
+            if (p == 0) { closeEventAt = 0; closeAll(c); setStatus(T.t("Posición cerrada")); return; }
+            if (now - closeEventAt > optExtMs) { closeEventAt = 0; if (closing == null && closeWaitAt == 0) restoreHeld(c); }
+        }
+        // tras un corte del bróker la cuenta puede dar 0 un momento con la posición abierta: se vuelve a contar el plazo
+        if (now - lastCheckAt > 10_000) mismatchAt = 0;
+        lastCheckAt = now;
+        Integer a = optAcctMode ? null : acctPos(c);
+        boolean back = p == 0 && extOff != 0 && a != null && a != 0 && a == c.getPosition();
+        boolean less = p != 0 && a != null && (a == 0 || (a > 0) != (p > 0) || Math.abs(a) < Math.abs(p));
+        boolean orphan = false;
+        if (p == 0) for (Bracket b : brackets) orphan |= b.liveQty > 0;
+        checkExtra(a, p, less || back, now);
+        if (!less && !orphan && !back) { mismatchAt = 0; return; }
+        long key = p * 1_000_003L + (a == null ? 0 : a);
+        if (mismatchAt == 0 || key != mismatchKey) { mismatchAt = now; mismatchKey = key; return; }
+        if (now - mismatchAt < optExtMs) return;
+        mismatchAt = 0;
+        if (back) {
+            extOff = 0;
+            setStatus(T.t("ATENCIÓN: la cuenta vuelve a tener la posición que el panel daba por cerrada. Está SIN stop: pónselo"));
+            return;
+        }
+        if (!less) { closeAll(c); return; }
+        if (a == 0 || (a > 0) != (p > 0)) { closedOutside(c, p); return; }
+        extOff += p - a;
+        shrink(c, p > 0, Math.abs(a));
+        setStatus(String.format(T.t("ATENCIÓN: parte de la posición se ha cerrado por fuera del panel. Quedan %d y sus salidas se han ajustado"), Math.abs(a)));
+    }
+
+    /**
+     * La cuenta tiene contratos que el panel no lleva (abiertos por fuera, o un cierre del panel que coincidió con otro
+     * hecho por fuera): el panel no los cierra ni les pone stop, así que se avisa una vez.
+     */
+    private void checkExtra(Integer a, int p, boolean other, long now) {
+        int x = a == null || other ? 0 : a - p;
+        if (x != extraKey) { extraKey = x; extraAt = now; }
+        if (x == 0) { extraTold = 0; return; }
+        if (x == extraTold || now - extraAt < optExtMs) return;
+        extraTold = x;
+        setStatus(String.format(T.t("ATENCIÓN: la cuenta tiene %+d contratos que el panel no lleva: no tienen stop suyo y el panel no los cierra"), x));
+    }
+
+    private static boolean hasExit(List<Leg> ls) { for (Leg l : ls) if (l.live() || l.planned) return true; return false; }
+
+    private int coverOf(boolean buy, boolean stop) {
+        int n = 0;
+        for (Bracket b : brackets) if (b.buy == buy && b.liveQty > 0 && hasExit(stop ? b.sls : b.tps)) n += b.liveQty;
+        return n;
+    }
+
+    /** Contratos de ese lado que cubren sus salidas (el stop y el objetivo de los mismos contratos cuentan una vez). */
+    private int cover(boolean buy) { return Math.max(coverOf(buy, true), coverOf(buy, false)); }
+
+    /** Ajusta las salidas de ese lado para que no cubran más de {@code keep} contratos (primero las más nuevas). */
+    private void shrink(OrderContext c, boolean buy, int keep) {
+        // el stop y el objetivo de los mismos contratos pueden ir por separado: se cuenta cada tipo por su lado
+        int stops = coverOf(buy, true) - keep, targets = coverOf(buy, false) - keep;
+        // primero lo que sobra de todo lo que tiene cada entrada; después, lo que quede suelto
+        for (int pass = 0; pass < 2; pass++) for (int i = brackets.size() - 1; i >= 0; i--) {
+            if (i >= brackets.size()) continue;
+            Bracket b = brackets.get(i);
+            if (b.buy != buy || b.liveQty <= 0) continue;
+            boolean st = hasExit(b.sls), tg = hasExit(b.tps);
+            int k = keep <= 0 ? b.liveQty : !st && !tg ? 0 : Math.min(b.liveQty, pass == 0
+                ? Math.min(st ? stops : Integer.MAX_VALUE, tg ? targets : Integer.MAX_VALUE)
+                : Math.max(st ? stops : 0, tg ? targets : 0));
+            if (k <= 0) continue;
+            if (keep > 0 && pass == 1 && st && tg && stops <= 0 && !b.multi) {
+                // solo sobran objetivos: se quita el objetivo, nunca un stop que hace falta
+                targets -= b.liveQty;
+                Leg t = b.tp;
+                if (t.live()) { engineCancels.add(t.order); c.cancelOrders(t.order); }
+                t.order = null; t.filledSeen = 0; t.planned = false; t.dropped = true;
+                cleanup(b);
+                continue;
+            }
+            if (st) stops -= k;
+            if (tg) targets -= k;
+            if (b.multi) {
+                for (int j = b.slotSt.length - 1, left = k; j >= 0 && left > 0; j--) if (b.slotSt[j] == OPEN) { b.slotSt[j] = DONE; left--; }
+                syncMulti(c, b);
+            } else {
+                b.liveQty -= k;
+                for (Leg l : b.legs()) {
+                    if (!l.live()) continue;
+                    if (b.liveQty > 0) { l.order.setAdjQuantity(b.liveQty + (l.pre && b.entryPending() ? b.remaining() : 0)); c.submitOrders(l.order); }
+                    else { engineCancels.add(l.order); c.cancelOrders(l.order); l.order = null; l.filledSeen = 0; l.pre = false; }
+                }
+            }
+            cleanup(b);
+        }
+    }
+
+    /** MotiveWave solo avisa cuando una orden se ejecuta entera: lo ejecutado en parte se protege desde aquí. */
+    private void checkPartials(OrderContext c) {
+        long now = System.currentTimeMillis();
+        for (Bracket b : new ArrayList<>(brackets)) {
+            if (b.entry != null && !b.entryDone && b.entry.isActive() && filled(b.entry) > b.entryFilledSeen) {
+                if (b.partAt == 0) b.partAt = now;
+                if (now - b.partAt >= optPartMs) {
+                    b.partAt = 0;
+                    entryFilled(c, b, b.entry);
+                    setStatus(String.format(T.t("Entrada ejecutada en parte: %d de %d, ya con sus salidas"), b.entryFilledSeen, b.qty));
+                }
+            } else b.partAt = 0;
+            for (Leg l : b.legs()) {
+                if (!l.live() || filled(l.order) <= l.filledSeen) { l.partAt = 0; continue; }
+                if (l.partAt == 0) l.partAt = now;
+                if (now - l.partAt >= optPartMs) { l.partAt = 0; legFilled(c, b, l.order); dirty = true; }
+            }
+        }
+    }
+
+    /** Órdenes a mercado a las que el bróker no contesta: se avisa, se pide su cancelación y dejan de estorbar. */
+    private void checkAnswers(OrderContext c) {
+        long now = System.currentTimeMillis();
+        Order cl = closing;
+        // rechazado o cancelado sin que MotiveWave haya avisado: no hay que esperar al plazo
+        if (cl != null && now - closingAt >= 1000 && !cl.isActive() && !cl.isFilled()) { closeFailed(cl); cl = null; }
+        if (cl != null && now - closingAt >= optAnswerMs) {
+            closing = null;
+            tryCancel(c, cl);
+            restoreHeld(c);
+            setStatus(T.t("ATENCIÓN: el bróker no contesta al cierre. Mira la posición en el bróker antes de volver a pulsar"));
+        }
+        for (Bracket b : new ArrayList<>(brackets)) {
+            Order o = b.entry;
+            if (o == null || b.lost || b.entryDone || b.sentAt == 0 || now - b.sentAt < optAnswerMs || filled(o) > 0) continue;
+            if (o.getType() != Enums$OrderType.MARKET) {
+                if (o.isActive()) { b.acked = true; b.goneAt = 0; continue; }
+                if (b.acked || o.isCancelled()) {
+                    // el bróker la tenía y ya no está (p. ej. recién cancelada): contestó, solo falta que llegue el aviso
+                    if (b.goneAt == 0) b.goneAt = now;
+                    else if (now - b.goneAt >= optAnswerMs) { closed(o); dirty = true; }
+                    continue;
+                }
+            }
+            b.lost = true;
+            tryCancel(c, o);
+            setStatus(T.t("ATENCIÓN: el bróker no contesta a ") + signed(b.buy, b.qty) + " " + typeLabel(o) + T.t(". Mira la posición en el bróker antes de repetirla")
+                + T.t(" · Puede que supere el máximo de contratos de la cuenta"));
+        }
+        // objetivo MIT que salió a mercado y no tiene respuesta: se suelta para que pueda volver a intentarse
+        for (Bracket b : new ArrayList<>(brackets)) for (Leg l : b.tps) {
+            Order o = l.order;
+            if (!l.mit || !l.live() || filled(o) > 0 || now - l.lastMoveMs < optAnswerMs) continue;
+            engineCancels.add(o);
+            l.order = null; l.filledSeen = 0;
+            tryCancel(c, o);
+            setStatus(T.t("ATENCIÓN: el bróker no contesta a ") + signed(!b.buy, o.getQuantity()) + " MIT" + T.t(". Mira la posición en el bróker antes de repetirla"));
+        }
+    }
+
+    private static void tryCancel(OrderContext c, Order o) { try { c.cancelOrders(o); } catch (Throwable ignore) { } }
 
     /** Punto de equilibrio: mueve los stops al precio medio (± ticks) o crea uno si no hay. */
     void breakeven() {
         run(() -> {
             OrderContext c = need(); if (c == null) return;
-            int pos = c.getPosition();
+            int pos = pos(c);
             if (pos == 0) { setStatus(T.t("Punto de equilibrio: no hay posición abierta")); return; }
             Instrument in = c.getInstrument();
             boolean lng = pos > 0;
-            float avg = c.getAvgEntryPrice();
+            float avg = avg(c);
             float be = (float) in.round(lng ? avg + optBeOffset * in.getTickSize() : avg - optBeOffset * in.getTickSize());
             if (lng ? be >= bid(c) : be <= ask(c)) {
                 setStatus(T.t("Punto de equilibrio NO aplicado: el precio está en contra (") + fmt(be) + T.t(" se ejecutaría ya)"));
@@ -478,7 +1070,7 @@ final class TradeEngine {
             adopt(c);
             if (linkExits(c)) return;
             List<Bracket> free = new ArrayList<>();
-            for (Bracket b : brackets) if (b.entryPending() && b.liveQty == 0 && b.link == null) free.add(b);
+            for (Bracket b : brackets) if (b.entryPending() && !b.lost && b.liveQty == 0 && b.link == null) free.add(b);
             if (free.size() < 2) { setStatus(T.t("Enlazar: hacen falta al menos 2 órdenes de entrada pendientes sin enlazar")); return; }
             Object group = new Object();
             for (Bracket b : free) b.link = group;
@@ -488,7 +1080,7 @@ final class TradeEngine {
 
     /** Órdenes sueltas contrarias a la posición -> salidas OCO de la posición. Devuelve false si no hay ninguna. */
     private boolean linkExits(OrderContext c) {
-        int pos = c.getPosition();
+        int pos = pos(c);
         if (pos == 0) return false;
         boolean lng = pos > 0;
         List<Bracket> stops = new ArrayList<>(), lims = new ArrayList<>();
@@ -528,7 +1120,7 @@ final class TradeEngine {
         Bracket pb = newBracket(lng, src.qty);
         pb.num = src.num;                                    // las mismas órdenes conservan su número
         pb.positional = true; pb.entryDone = true; pb.liveQty = src.qty; pb.entryFilledSeen = src.qty;
-        pb.ref = c.getAvgEntryPrice();
+        pb.ref = avg(c);
         pb.trailTrigDist = cfg.trailTrigger * tick; pb.trailDist = cfg.trailDist * tick;
         if (stop != null) { pb.sl.planned = true; pb.sl.order = stop.entry; pb.sl.price = orderPrice(stop.entry); pb.sl.filledSeen = filled(stop.entry); brackets.remove(stop); }
         if (target != null) { pb.tp.planned = true; pb.tp.order = target.entry; pb.tp.price = orderPrice(target.entry); pb.tp.filledSeen = filled(target.entry); brackets.remove(target); }
@@ -758,8 +1350,12 @@ final class TradeEngine {
                 setStatus(T.t("Cantidad NO cambiada: la entrada ya se ha ejecutado en parte y sus salidas están repartidas"));
                 return;
             }
+            int filledNow = b.synth || b.entry == null ? 0 : Math.max(filled(b.entry), b.entryFilledSeen);
+            String over = q > b.qty ? maxError(c, b.buy, Math.max(0, q - filledNow), b) : null;
+            if (over != null) { setStatus(T.t("Cantidad NO cambiada: ") + over.replaceFirst("^NO enviada: |^NOT sent: ", "")); return; }
+            if (!b.synth && (b.entry == null || !b.entry.isActive())) { setStatus(T.t("Cantidad NO cambiada: ") + T.t("la orden ya no está viva")); return; }
             if (b.synth) { b.qty = q; }
-            else if (b.entry != null && b.entry.isActive()) {
+            else {
                 b.entry.setAdjQuantity(q);
                 c.submitOrders(b.entry);
                 b.qty = q;
@@ -792,7 +1388,10 @@ final class TradeEngine {
         run(() -> {
             OrderContext c = ctx; if (c == null || o == null) return;
             noteAccount(o);
+            acctPos(c);                 // queda visto que la cuenta informa de su posición, aunque se cierre por fuera enseguida
             clearPending(o);
+            boolean closed = same(closing, o) && o.isFilled();
+            if (closed) closing = null;
             Bracket b = byEntry(o);
             nakedWarn = false;
             fillNote = null;
@@ -804,10 +1403,33 @@ final class TradeEngine {
             setStatus(String.format(T.loc(), T.t("EJECUTADA %s%d @ %s"), o.isBuy() ? "+" : "-", filled(o), fmt(o.getAvgFillPrice()))
                 + (fillNote != null ? " · " + fillNote : "")
                 + (nakedWarn ? T.t(" · ATENCIÓN: el stop se ejecutó ANTES que su entrada, revisa la posición") : ""));
+            if (b == null && !closed) checkReversed(c, o);
+            // cierre propio: las salidas se quitan ya (MotiveWave no avisa de "posición cerrada" si sus cuentas no dan cero)
+            if (closed) {
+                int left = pos(c);
+                if (left == 0) closeAll(c);
+                else {
+                    closeEventAt = System.currentTimeMillis();
+                    if ((left > 0) != (closingPos > 0))
+                        setStatus(String.format(T.t("ATENCIÓN: el stop se ejecutó a la vez que el cierre y la posición ha quedado girada: %+d, SIN stop"), left));
+                }
+            }
+            closeStep(c);
+            flatStep(c);
         });
     }
 
-    void orderCancelled(Order o) { run(() -> closed(o)); }
+    /** Una salida que se ejecuta cuando ya no tocaba (se estaba cancelando, o la posición se cerró a la vez) la deja al revés. */
+    private void checkReversed(OrderContext c, Order o) {
+        int p = c == null || filled(o) == 0 ? 0 : pos(c);
+        if (p == 0 || (p > 0) != o.isBuy() || coverOf(p > 0, true) >= Math.abs(p)) return;
+        setStatus(String.format(T.t("ATENCIÓN: una salida se ejecutó mientras se cancelaba y la posición es ahora %+d: puede estar SIN stop"), p));
+    }
+
+    void orderCancelled(Order o) { run(() -> {
+        if (o != null && same(closing, o)) closeFailed(o);
+        else { boolean exit = o != null && byEntry(o) == null; closed(o); if (exit) checkReversed(ctx, o); }
+        retryStops(ctx); closeStep(ctx); flatStep(ctx); }); }
 
     void orderRejected(Order o) {
         run(() -> {
@@ -815,42 +1437,60 @@ final class TradeEngine {
             if (o.isActive()) {
                 // lo rechazado es una MODIFICACIÓN: la orden sigue viva con su precio anterior
                 clearPending(o);
+                Bracket eb = byEntry(o);
+                if (eb != null) eb.maxCut = false;      // sigue viva: vuelve a contar para el máximo
                 setStatus(T.t("Modificación RECHAZADA por el bróker: ") + (o.isBuy() ? "+" : "-") + o.getQuantity() + " " + typeLabel(o) + T.t(" sigue en ") + fmt(orderPrice(o)));
                 return;
             }
+            if (same(closing, o)) { closeFailed(o); return; }
+            Bracket sb = byLeg(o);
+            Leg sl = sb == null ? null : legOf(sb, o);
+            float px = orderPrice(o);
             closed(o);
-            setStatus(T.t("RECHAZADA por el bróker: ") + (o.isBuy() ? "+" : "-") + o.getQuantity() + " " + typeLabel(o));
+            setStatus(T.t("RECHAZADA por el bróker: ") + (o.isBuy() ? "+" : "-") + o.getQuantity() + " " + typeLabel(o) + rejectReason(o));
+            if (sl != null && sl.stop && o.getType() != Enums$OrderType.MARKET) stopRejected(sb, sl, px);
+            closeStep(ctx);
         });
     }
 
     void orderModified(Order o) { run(() -> { if (o != null) { noteAccount(o); clearPending(o); } }); }
 
-    /** Posición a cero: se cancelan las salidas que sigan vivas (como hace DeepCharts). */
+    /**
+     * MotiveWave avisa de "posición cerrada" según su cuenta de las órdenes de la estrategia. Si se cerró algo
+     * por fuera, esa cuenta puede dar cero con una posición de verdad abierta: se comprueba antes de quitar nada.
+     */
     void positionClosed() {
         run(() -> {
             OrderContext c = ctx; if (c == null) return;
-            List<Order> cancel = new ArrayList<>();
-            List<Order> resize = new ArrayList<>();
-            for (Iterator<Bracket> it = brackets.iterator(); it.hasNext();) {
-                Bracket b = it.next();
-                if (b.multi) for (int i = 0; i < b.slotSt.length; i++) if (b.slotSt[i] == OPEN) b.slotSt[i] = DONE;
-                for (Leg l : b.legs()) {
-                    int pq = pendQty(b, l);
-                    if (l.pre && l.live() && b.entryPending() && pq > 0) {
-                        // stop en el bróker de una entrada que sigue pendiente: se queda, por lo que falta por ejecutar
-                        if (l.order.getQuantity() != pq) { l.order.setAdjQuantity(pq); resize.add(l.order); }
-                        continue;
-                    }
-                    if (l.live()) { cancel.add(l.order); engineCancels.add(l.order); }
-                    l.order = null; l.filledSeen = 0; l.pre = false;
-                }
-                b.liveQty = 0; b.trailActive = false; b.beDone = false;
-                if (!b.entryPending()) it.remove();
-            }
-            if (!cancel.isEmpty()) c.cancelOrders(cancel);
-            if (!resize.isEmpty()) c.submitOrders(resize);
+            if (pos(c) != 0) { closeEventAt = System.currentTimeMillis(); return; }
+            closeAll(c);
             setStatus(T.t("Posición cerrada"));
         });
+    }
+
+    /** Posición a cero: se cancelan las salidas que sigan vivas (como hace DeepCharts). */
+    private void closeAll(OrderContext c) {
+        List<Order> cancel = new ArrayList<>();
+        List<Order> resize = new ArrayList<>();
+        for (Iterator<Bracket> it = brackets.iterator(); it.hasNext();) {
+            Bracket b = it.next();
+            if (b.multi) for (int i = 0; i < b.slotSt.length; i++) if (b.slotSt[i] == OPEN) b.slotSt[i] = DONE;
+            for (Leg l : b.legs()) {
+                int pq = pendQty(b, l);
+                if (l.pre && l.live() && b.entryPending() && pq > 0) {
+                    // stop en el bróker de una entrada que sigue pendiente: se queda, por lo que falta por ejecutar
+                    if (l.order.getQuantity() != pq) { l.order.setAdjQuantity(pq); resize.add(l.order); }
+                    continue;
+                }
+                if (l.live()) { cancel.add(l.order); engineCancels.add(l.order); }
+                l.order = null; l.filledSeen = 0; l.pre = false;
+            }
+            b.liveQty = 0; b.trailActive = false; b.beDone = false;
+            if (!b.entryPending()) it.remove();
+        }
+        held.clear(); stopRetry.clear(); closeWait.clear(); closeWaitAt = 0; coverAt = 0;
+        if (!cancel.isEmpty()) c.cancelOrders(cancel);
+        if (!resize.isEmpty()) c.submitOrders(resize);
     }
 
     /** Último precio negociado: STP LMT emulados, BE automático y trailing. */
@@ -861,7 +1501,15 @@ final class TradeEngine {
         if (tickQueued.compareAndSet(false, true) && !submit(() -> {
                 tickQueued.set(false);
                 OrderContext c = ctx; if (c == null) return;
-                checkSynths(c);
+                checkPartials(c);
+                checkAccount(c);
+                checkAnswers(c);
+                retryStops(c);
+                closeStep(c);
+                flatStep(c);
+                checkCover(c);
+                enforceMax(c);
+                if (!closeBusy()) checkSynths(c);
                 manage(c);
             }, false))
             tickQueued.set(false);
@@ -922,7 +1570,7 @@ final class TradeEngine {
      */
     private AvgPlan avgPlan(OrderContext c, boolean buy, float ref) {
         AvgPlan p = new AvgPlan();
-        int pos = c.getPosition();
+        int pos = pos(c);
         boolean posSide = buy ? pos > 0 : pos < 0;
         int covered = 0;
         boolean any = false, allBe = true;
@@ -931,12 +1579,12 @@ final class TradeEngine {
         for (Bracket b : brackets) {
             if (b.buy != buy) continue;
             int live = posSide ? b.liveQty : 0;
-            int pend = b.entryPending() ? b.remaining() : 0;
+            int pend = b.entryPending() && !b.lost ? b.remaining() : 0;
             if (live <= 0 && pend <= 0) continue;
             any = true;
             if (b.multi) {
                 // varios stops: cada contrato cuenta con el suyo
-                float from = Float.isNaN(b.ref) ? c.getAvgEntryPrice() : b.ref;
+                float from = Float.isNaN(b.ref) ? avg(c) : b.ref;
                 int covLive = 0, covPend = 0;
                 double r = 0;
                 for (Leg st : b.sls) {
@@ -965,7 +1613,7 @@ final class TradeEngine {
             }
             double r = 0;
             if (live > 0) {
-                float from = Float.isNaN(b.ref) ? c.getAvgEntryPrice() : b.ref;
+                float from = Float.isNaN(b.ref) ? avg(c) : b.ref;
                 r += pnl(c, from, sp, buy ? live : -live);
                 covered += live;
             }
@@ -1232,6 +1880,9 @@ final class TradeEngine {
 
     /** {@code fixedQty} > 0: cantidad ya calculada (Promediado) en vez de sacarla del riesgo del SL. */
     private boolean placeEntry(OrderContext c, boolean buy, Kind kind, float price, Float slAbs, int fixedQty) {
+        // el cierre va por los contratos que hay ahora: una orden que se ejecutara a la vez dejaría la posición abierta o girada
+        if (closeBusy()) { setStatus(T.t("NO enviada: hay un cierre en marcha, espera a que termine")); return false; }
+        flatOrders.clear(); flatFill = false;
         Instrument in = c.getInstrument();
         double tick = in.getTickSize();
         if (kind != Kind.MARKET) {
@@ -1260,6 +1911,8 @@ final class TradeEngine {
         if (slAbs == null && strat == null && cfg.oco && cfg.slOn && Config.isPct(cfg.slUnit) && Double.isNaN(moneyOf(c, cfg.slUnit, cfg.slValue()))) unitBad = balanceMissing(cfg.slUnit);
         if (strat == null && (cfg.oco || slAbs != null) && cfg.tpOn && Config.isPct(cfg.tpUnit) && Double.isNaN(moneyOf(c, cfg.tpUnit, cfg.tpValue()))) unitBad = balanceMissing(cfg.tpUnit);
         if (unitBad != null) { setStatus(T.t("NO enviada: ") + unitBad); return false; }
+        String over = maxError(c, buy, q, null);
+        if (over != null) { setStatus(over); return false; }
         if (!rateOk()) { setStatus(T.t("Límite de órdenes por segundo alcanzado: envío bloqueado")); return false; }
 
         Bracket b = newBracket(buy, q);
@@ -1305,6 +1958,7 @@ final class TradeEngine {
             }
         }
         brackets.add(b);
+        b.sentAt = System.currentTimeMillis();
         List<Order> pre = preStops(c, b);
         if (pre.isEmpty()) c.submitOrders(b.entry);
         else if (pre.size() == 1) c.submitOrders(b.entry, pre.get(0));
@@ -1398,7 +2052,7 @@ final class TradeEngine {
             if (want > 0) {
                 if (l.live()) {
                     if (l.order.getQuantity() != want) { l.order.setAdjQuantity(want); send.add(l.order); }
-                } else {
+                } else if (!isHeld(l)) {
                     l.filledSeen = 0; l.pre = false;
                     l.order = l.stop ? c.createStopOrder(exit, Enums$TIF.GTC, want, l.price)
                                      : c.createLimitOrder(exit, Enums$TIF.GTC, want, l.price);
@@ -1503,15 +2157,18 @@ final class TradeEngine {
         if (b.multi) {
             int left = n;
             for (int i = 0; i < b.slotSt.length && left > 0; i++) if (b.slotSt[i] == PEND) { b.slotSt[i] = OPEN; left--; }
+            if (closeBusy()) for (Leg l : b.tps) if (l.planned && !l.live() && !isHeld(l)) held.add(new Held(b, l));
             syncMulti(c, b);
             fixRisk(c, b);
             return;
         }
         b.liveQty += n;
+        // ejecutada con un cierre en marcha: el stop sale igual, pero el objetivo ocuparía el sitio del cierre (vuelve si el cierre falla)
+        if (closeBusy() && b.tp.planned && !b.tp.live() && !isHeld(b.tp)) held.add(new Held(b, b.tp));
         Enums$OrderAction exit = exitAction(b);
         List<Order> send = new ArrayList<>();
         for (Leg l : new Leg[]{b.sl, b.tp}) {
-            if (!l.planned || !l.resolved()) continue;
+            if (!l.planned || !l.resolved() || isHeld(l)) continue;
             if (l.live()) {
                 if (l.pre) {
                     // el stop adelantado ya cubre toda la entrada; solo se ajusta si esta terminó incompleta
@@ -1534,7 +2191,7 @@ final class TradeEngine {
     /** Fija el riesgo inicial de un bracket la primera vez que tiene contratos abiertos con stop. */
     private void fixRisk(OrderContext c, Bracket b) {
         if (!Double.isNaN(b.riskPer) || b.liveQty <= 0) return;
-        b.riskPer = riskPerLive(c, b, b.positional ? c.getAvgEntryPrice() : b.ref);
+        b.riskPer = riskPerLive(c, b, b.positional ? avg(c) : b.ref);
     }
 
     /** Pérdida media por contrato si saltan los stops del bracket ahora, desde {@code ref}; NaN si no hay stops o no pierden. */
@@ -1609,7 +2266,7 @@ final class TradeEngine {
 
     /** Texto tras la etiqueta de la posición: P/L y, según los ajustes, R y riesgo de sus stops. */
     private String positionLabel(OrderContext c, int pos, float avg) {
-        double pl = c.getUnrealizedPnL();
+        double pl = openPnl(c);
         StringBuilder sb = new StringBuilder(money(pl));
         if (!optPosR && !optPosRisk) return sb.toString();
         boolean lng = pos > 0;
@@ -1664,10 +2321,13 @@ final class TradeEngine {
         if (o == null) return;
         clearPending(o);
         boolean mine = removeSame(engineCancels, o);
+        if (o.getOrderId() != null) leavingAt.remove(o.getOrderId());
+        leavingAt.remove(o);
         Bracket b = byEntry(o);
         if (b != null) {
-            b.entryDone = true; b.link = null;
             OrderContext c = ctx;
+            if (c != null && filled(o) > b.entryFilledSeen) entryFilled(c, b, o);    // cancelada a medias: lo ejecutado lleva sus salidas
+            b.entryDone = true; b.link = null;
             if (b.multi) {
                 // lo que no llegó a ejecutarse ya no cuenta; los stops adelantados se ajustan o se retiran
                 for (int i = 0; i < b.slotSt.length; i++) if (b.slotSt[i] == PEND) b.slotSt[i] = DONE;
@@ -1744,7 +2404,7 @@ final class TradeEngine {
     private String pickError(OrderContext c, String id, boolean stop) {
         String what = stop ? "SL" : "TP";
         if ("POS".equals(id)) {
-            if (c.getPosition() == 0) return what + T.t(": no hay posición abierta");
+            if (pos(c) == 0) return what + T.t(": no hay posición abierta");
             if (uncovered(c, stop) <= 0) return what + T.t(": toda la posición ya tiene ") + (stop ? "stop" : T.t("objetivo")) + T.t(" (arrástralo para moverlo)");
             return null;
         }
@@ -1758,7 +2418,7 @@ final class TradeEngine {
     private int uncovered(OrderContext c, boolean stop) {
         int covered = 0;
         for (Bracket b : brackets) covered += coveredQty(b, stop);
-        return Math.abs(c.getPosition()) - covered;
+        return Math.abs(pos(c)) - covered;
     }
 
     /** Precio de entrada de una orden pendiente (real o STP LMT emulada). */
@@ -1766,12 +2426,13 @@ final class TradeEngine {
 
     /** Coloca el SL/TP elegido en el precio marcado. Si el precio no vale, sigue armado para reintentar. */
     private void placePick(OrderContext c, float px) {
+        if (closeBusy()) { pick = null; setStatus(T.t("NO enviada: hay un cierre en marcha, espera a que termine")); return; }
         Pick p = pick;
         String bad = pickError(c, p.id, p.stop);
         if (bad != null) { pick = null; hover = null; setStatus(bad); return; }
         String what = p.stop ? "SL" : "TP";
         if ("POS".equals(p.id)) {
-            boolean lng = c.getPosition() > 0;
+            boolean lng = pos(c) > 0;
             String err = sideError(c, !lng, p.stop ? Kind.STOP : Kind.LIMIT, px);
             if (err != null) { setStatus(what + T.t(" NO colocado: ") + err); return; }
             Bracket pb = positional(c, lng, uncovered(c, p.stop), p.stop);
@@ -1881,9 +2542,9 @@ final class TradeEngine {
     }
 
     private void positionButton(OrderContext c, String btn) {
-        int pos = c.getPosition();
+        int pos = pos(c);
         if (pos == 0) return;
-        if ("X".equals(btn)) { c.closeAtMarket(); setStatus(T.t("Cerrando posición a mercado")); return; }
+        if ("X".equals(btn)) { closeNow(c, new ArrayList<>()); return; }
         boolean stop = "SL".equals(btn);
         if (!stop && !"TP".equals(btn)) return;
         // el precio lo decide el usuario en el gráfico (no la configuración del panel)
@@ -1895,7 +2556,7 @@ final class TradeEngine {
         for (Bracket b : brackets) if (b.positional && b.buy == lng && b.liveQty > 0 && !b.leg(stop).live()) return b;
         Bracket b = newBracket(lng, qty);
         b.positional = true; b.entryDone = true; b.liveQty = qty; b.entryFilledSeen = qty;
-        b.ref = c.getAvgEntryPrice();
+        b.ref = avg(c);
         double tick = c.getInstrument().getTickSize();
         b.trailTrigDist = cfg.trailTrigger * tick; b.trailDist = cfg.trailDist * tick;
         brackets.add(b);
@@ -2116,9 +2777,17 @@ final class TradeEngine {
         for (Bracket b : new ArrayList<>(brackets)) {
             if (!b.synth) continue;
             if (b.buy ? last < b.synthStop : last > b.synthStop) continue;
+            String over = maxError(c, b.buy, b.qty, b);
+            if (over != null) {
+                // entretanto la posición ha crecido: la STP LMT no se dispara y se quita
+                b.synth = false; b.link = null; cleanup(b);
+                setStatus(T.t("ATENCIÓN: STP LMT cancelada sin dispararse. ") + over);
+                continue;
+            }
             b.synth = false;
             Enums$OrderAction act = b.buy ? Enums$OrderAction.BUY : Enums$OrderAction.SELL;
             b.entry = c.createLimitOrder(act, optEntryGtc ? Enums$TIF.GTC : Enums$TIF.DAY, b.qty, b.synthLimit);
+            b.sentAt = System.currentTimeMillis();
             c.submitOrders(b.entry);
             setStatus(T.t("STP LMT disparada: límite en ") + fmt(b.synthLimit));
         }
@@ -2150,7 +2819,7 @@ final class TradeEngine {
             List<Leg> stops = new ArrayList<>();
             for (Leg st : b.sls) if (st.live() && !Float.isNaN(orderPrice(st.order))) stops.add(st);
             if (stops.isEmpty()) continue;
-            float ref = b.positional ? c.getAvgEntryPrice() : b.ref;
+            float ref = b.positional ? avg(c) : b.ref;
             if (b.autoBe && !b.beDone && !Float.isNaN(ref)) {
                 double fav = b.buy ? px - ref : ref - px;
                 if (fav >= b.beTrig) {
@@ -2352,6 +3021,65 @@ final class TradeEngine {
         return null;
     }
 
+    /**
+     * Contratos de ese lado si se ejecutaran todas las entradas pendientes de ese lado: la posición (en positivo
+     * si es de ese lado, en negativo si es del contrario) más lo que falta por ejecutar de cada entrada.
+     */
+    private int exposure(OrderContext c, boolean buy, Bracket skip) { return exposure(c, buy, skip, true); }
+
+    private int exposure(OrderContext c, boolean buy, Bracket skip, boolean withAccount) {
+        int n = buy ? pos(c) : -pos(c);
+        Integer a = withAccount ? acctPos(c) : null;
+        if (a != null) n = Math.max(n, buy ? a : -a);           // también lo abierto por fuera del panel
+        for (Bracket b : brackets) {
+            if (b == skip || b.buy != buy || b.maxCut || b.lost || !b.entryPending()) continue;
+            n += b.synth || b.entry == null ? b.qty : Math.max(0, b.qty - Math.max(filled(b.entry), b.entryFilledSeen));
+        }
+        return n;
+    }
+
+    /** Motivo para no enviar q contratos más de ese lado (máximo de contratos de la cuenta), o null. */
+    private String maxError(OrderContext c, boolean buy, int q, Bracket skip) {
+        int max = optMaxQty;
+        if (max <= 0) return null;
+        int now = exposure(c, buy, skip);
+        if (now + q <= max) return null;
+        return String.format(T.t("NO enviada: %s%d superaría el máximo de %d contratos (ya hay %d entre posición y entradas pendientes de ese lado)"),
+            buy ? "+" : "-", q, max, Math.max(0, now));
+    }
+
+    /**
+     * Máximo de contratos también cuando algo cambia fuera del panel (una orden del DOM o del bróker, una
+     * ejecución): las entradas pendientes que ya no caben se cancelan, de la más nueva a la más antigua.
+     */
+    private void enforceMax(OrderContext c) {
+        int max = optMaxQty;
+        if (max <= 0) return;
+        for (boolean buy : new boolean[]{true, false}) {
+            int worst = exposure(c, buy, null), i0 = buy ? 0 : 1;
+            if (worst <= max) { overAt[i0] = 0; continue; }
+            if (exposure(c, buy, null, false) <= max) {
+                // solo lo dice la cuenta: puede ser que la posición haya llegado un momento antes que el aviso de ejecución
+                long now = System.currentTimeMillis();
+                if (overAt[i0] == 0) overAt[i0] = now;
+                if (now - overAt[i0] < optOverMs) continue;
+            }
+            overAt[i0] = 0;
+            int cut = 0;
+            for (int i = brackets.size() - 1; i >= 0 && worst > max; i--) {
+                Bracket b = brackets.get(i);
+                if (b.buy != buy || b.maxCut || b.lost || !b.entryPending()) continue;
+                int left = b.synth || b.entry == null ? b.qty : Math.max(0, b.qty - Math.max(filled(b.entry), b.entryFilledSeen));
+                b.maxCut = true;
+                worst -= left;
+                cut++;
+                if (b.synth) { b.synth = false; b.link = null; cleanup(b); }
+                else if (b.entry != null && b.entry.isActive()) c.cancelOrders(b.entry);
+            }
+            if (cut > 0) setStatus(String.format(T.t("ATENCIÓN: %d entrada(s) pendiente(s) cancelada(s): superarían el máximo de %d contratos"), cut, max));
+        }
+    }
+
     private boolean rateOk() {
         long now = System.currentTimeMillis();
         while (!submitTimes.isEmpty() && now - submitTimes.peekFirst() > 1000) submitTimes.pollFirst();
@@ -2468,8 +3196,12 @@ final class TradeEngine {
     private float orderPrice(Order o) {
         if (o == null) return Float.NaN;
         for (PendingPx p : pendingPx) if (same(p.o, o)) return p.px;
-        Float lp = o.getLimitPrice(), sp = o.getStopPrice();
-        if (o.getType() == Enums$OrderType.STOP && sp != null) return sp;
+        // solo el precio que tiene ese tipo: pedirle el otro hace que MotiveWave escriba un error en su log cada vez
+        Enums$OrderType ty = o.getType();
+        if (ty == Enums$OrderType.MARKET) return Float.NaN;
+        Float sp = ty == Enums$OrderType.LIMIT ? null : o.getStopPrice();
+        if (ty == Enums$OrderType.STOP) return sp != null ? sp : Float.NaN;
+        Float lp = o.getLimitPrice();
         if (lp != null) return lp;
         if (sp != null) return sp;
         return Float.NaN;
@@ -2511,11 +3243,24 @@ final class TradeEngine {
         return sb.toString();
     }
 
+    /** ¿Ha pedido el panel quitar esa orden hace poco y el bróker aún no lo ha hecho? */
+    private boolean leaving(Order o) {
+        boolean mine = false;
+        for (Order x : engineCancels) if (same(x, o)) { mine = true; break; }
+        if (!mine) return false;
+        long now = System.currentTimeMillis();
+        Object key = o.getOrderId() != null ? o.getOrderId() : o;
+        Long since = leavingAt.putIfAbsent(key, now);
+        // si el bróker no la quita, vuelve a verse en el gráfico: sigue viva
+        return since == null || now - since < optAnswerMs;
+    }
+
     /** Las órdenes activas que el motor no conoce se adoptan como entradas sin salidas. */
     private List<Order> adopt(OrderContext c) {
         List<Order> act = activeOrders(c);
         for (Order o : act) {
-            if (byEntry(o) != null || byLeg(o) != null) continue;
+            if (byEntry(o) != null || byLeg(o) != null || o.getType() == Enums$OrderType.MARKET) continue;   // a mercado: un cierre en camino
+            if (leaving(o)) continue;                   // una salida que el propio panel está quitando no es una entrada nueva
             Bracket b = newBracket(o.isBuy(), o.getQuantity());
             b.entry = o;
             b.ref = orderPrice(o);
@@ -2589,7 +3334,7 @@ final class TradeEngine {
         Pick p = pick;
         if (p != null) {
             boolean lng;
-            if ("POS".equals(p.id)) lng = c.getPosition() > 0;
+            if ("POS".equals(p.id)) lng = pos(c) > 0;
             else { Bracket b = bySerial(p.id); if (b == null) return null; lng = b.buy; }
             return (p.stop ? "S" : "T") + (lng ? "L" : "S");
         }
@@ -2617,15 +3362,15 @@ final class TradeEngine {
             Instrument in = c.getInstrument();
             Object br = in.getBroker();
             return new PanelSnapshot(true, symbol, br == null ? "—" : br.toString(), account, c.getCashBalance(),
-                c.getPosition(), c.getUnrealizedPnL(), dailyPnl(c), armedText(a), status, ab, ak, autoInitialBalance(c));
+                pos(c), openPnl(c), dailyPnl(c), armedText(a), status, ab, ak, autoInitialBalance(c));
         } catch (Throwable t) {
             return new PanelSnapshot(true, symbol, "—", account, 0, 0, 0, 0, armedText(a), status, ab, ak, Double.NaN);
         }
     }
 
     private void buildLines(OrderContext c, List<LineModel> out) {
-        int pos = c.getPosition();
-        float avg = pos != 0 ? c.getAvgEntryPrice() : Float.NaN;
+        int pos = pos(c);
+        float avg = pos != 0 ? avg(c) : Float.NaN;
         normalizeGroups();
         List<ExitView> exits = new ArrayList<>();
 
@@ -2799,9 +3544,9 @@ final class TradeEngine {
         boolean lng; int q; float ref; boolean wrong;
         double rp = Double.NaN;
         if ("POS".equals(p.id)) {
-            int pos = c.getPosition();
+            int pos = pos(c);
             if (pos == 0) return;
-            lng = pos > 0; q = Math.max(1, uncovered(c, p.stop)); ref = c.getAvgEntryPrice();
+            lng = pos > 0; q = Math.max(1, uncovered(c, p.stop)); ref = avg(c);
             wrong = sideError(c, !lng, p.stop ? Kind.STOP : Kind.LIMIT, h) != null;
         } else {
             Bracket b = bySerial(p.id);

@@ -46,9 +46,10 @@ final class T {
 
     static {
         M.put(" paso", " step");
-        M.put("Este gráfico opera la cuenta ", "This chart trades the account ");
-        M.put(" por separado: el otro gráfico de este activo opera ", " separately: the other chart of this instrument trades ");
-        M.put(". Para verlo como espejo, no lo actives (o actívalo con la misma cuenta).", ". To use it as a mirror, don't activate it (or activate it with the same account).");
+        M.put("Cuenta ", "Account ");
+        M.put(" añadida a este activo (ya estaba ", " added to this instrument (already there: ");
+        M.put("). Elige la cuenta en el campo Cuenta del panel: todos los gráficos del activo operan la elegida. No cierres esta pestaña: MotiveWave cancelaría las órdenes de esa cuenta.",
+              "). Pick the account in the panel's Account field: every chart of the instrument trades the one you pick. Don't close this tab: MotiveWave would cancel that account's orders.");
         M.put("Cuenta cambiada a ", "Account changed to ");
         M.put(": las órdenes de la otra cuenta ya no se muestran aquí", ": orders of the other account are no longer shown here");
         M.put("· inactiva: pulsa Activate", "· inactive: press Activate");
@@ -212,6 +213,50 @@ final class T {
         M.put(" sigue en ", " stays at ");
         M.put("RECHAZADA por el bróker: ", "REJECTED by the broker: ");
         M.put("Posición cerrada", "Position closed");
+        M.put("ATENCIÓN: cierre NO enviado: la cuenta no tiene ahora esta posición. Si la has cerrado por fuera, el panel se pondrá a cero en unos segundos",
+            "WARNING: close NOT sent: the account does not have this position right now. If you closed it outside the panel, the panel goes flat by itself in a few seconds");
+        M.put("ATENCIÓN: la cuenta vuelve a tener la posición que el panel daba por cerrada. Está SIN stop: pónselo",
+            "WARNING: the account has the position again that the panel took as closed. It has NO stop: add one");
+        M.put("ATENCIÓN: el bróker NO admite el stop por adelantado: queda interno y se enviará al ejecutarse la entrada",
+            "WARNING: the broker does NOT accept the stop in advance: the panel keeps it and will send it when the entry fills");
+        M.put("ATENCIÓN: el bróker ha RECHAZADO el stop: hay %d contratos SIN stop",
+            "WARNING: the broker REJECTED the stop: %d contracts have NO stop");
+        M.put("ATENCIÓN: el bróker ha RECHAZADO el stop: se quitan los objetivos para hacerle sitio y se vuelve a enviar",
+            "WARNING: the broker REJECTED the stop: the targets are removed to make room and the stop is sent again");
+        M.put("Posición reducida: sus salidas se han ajustado a %d",
+            "Position reduced: its exits were adjusted to %d");
+        M.put("ATENCIÓN: cierre RECHAZADO con entradas pendientes puestas: se quitan y se vuelve a cerrar",
+            "WARNING: close REJECTED with pending entries working: they are removed and the close is sent again");
+        M.put(" · Prueba con Cancel and Flat o con el botón de cerrar de MotiveWave",
+            " · Try Cancel and Flat or MotiveWave's own close button");
+        M.put("ATENCIÓN: la cuenta tiene %+d contratos que el panel no lleva: no tienen stop suyo y el panel no los cierra",
+            "WARNING: the account has %+d contracts the panel does not manage: they have no stop from the panel and it does NOT close them");
+        M.put(" · Puede que supere el máximo de contratos de la cuenta",
+            " · It may exceed the account's maximum contracts");
+        M.put("ATENCIÓN: una salida se ejecutó mientras se cancelaba y la posición es ahora %+d: puede estar SIN stop",
+            "WARNING: an exit filled while it was being cancelled and the position is now %+d: it may have NO stop");
+        M.put("ATENCIÓN: el stop se ejecutó a la vez que el cierre y la posición ha quedado girada: %+d, SIN stop",
+            "WARNING: the stop filled at the same time as the close and the position is now reversed: %+d, with NO stop");
+        M.put("NO enviada: hay un cierre en marcha, espera a que termine",
+            "NOT sent: a close is in progress, wait until it finishes");
+        M.put("Ya hay un cierre enviado: esperando la respuesta del bróker",
+            "A close is already on its way: waiting for the broker");
+        M.put("ATENCIÓN: la posición se ha cerrado por fuera del panel. El panel queda a cero y ha quitado sus órdenes de salida",
+            "WARNING: the position was closed outside the panel. The panel is now flat and has removed its exit orders");
+        M.put("ATENCIÓN: el bróker ha RECHAZADO el cierre. La posición sigue abierta",
+            "WARNING: the broker REJECTED the close. The position is still open");
+        M.put("ATENCIÓN: parte de la posición se ha cerrado por fuera del panel. Quedan %d y sus salidas se han ajustado",
+            "WARNING: part of the position was closed outside the panel. %d left, and its exits have been adjusted");
+        M.put("Entrada ejecutada en parte: %d de %d, ya con sus salidas",
+            "Entry partially filled: %d of %d, exits already placed");
+        M.put("ATENCIÓN: el bróker no contesta al cierre. Mira la posición en el bróker antes de volver a pulsar",
+            "WARNING: the broker is not answering the close. Check the position at the broker before pressing again");
+        M.put("ATENCIÓN: el bróker no contesta a ",
+            "WARNING: the broker is not answering ");
+        M.put(". Mira la posición en el bróker antes de repetirla",
+            ". Check the position at the broker before sending it again");
+        M.put("la orden ya no está viva",
+            "the order is no longer working");
         M.put("Modo ", "Mode ");
         M.put(": activa OCO Strategy con SL en Money o en % del balance (el importe es el riesgo por operación)", ": enable OCO Strategy with the SL in Money or % of balance (the amount is the risk per trade)");
         M.put(": el riesgo del SL es 0", ": the SL risk is 0");
@@ -336,6 +381,14 @@ final class T {
         M.put("Entradas GTC (si no, DAY)", "GTC entries (otherwise DAY)");
         M.put("Protecciones", "Protections");
         M.put("Máx. órdenes de entrada por segundo", "Max. entry orders per second");
+        M.put("Máx. contratos de la cuenta en este activo: posición + entradas pendientes de un lado (0 = sin límite)",
+              "Max. contracts of the account on this instrument: position + pending entries on one side (0 = no limit)");
+        M.put("NO enviada: %s%d superaría el máximo de %d contratos (ya hay %d entre posición y entradas pendientes de ese lado)",
+              "NOT sent: %s%d would exceed the maximum of %d contracts (%d already between position and pending entries on that side)");
+        M.put("ATENCIÓN: %d entrada(s) pendiente(s) cancelada(s): superarían el máximo de %d contratos",
+              "WARNING: %d pending entry(ies) cancelled: they would exceed the maximum of %d contracts");
+        M.put("ATENCIÓN: STP LMT cancelada sin dispararse. ", "WARNING: STP LMT cancelled without triggering. ");
+        M.put("Cantidad NO cambiada: ", "Quantity NOT changed: ");
         M.put("Clic directo en el gráfico: Ctrl = comprar, Shift = vender, +Alt = a mercado", "Direct click on the chart: Ctrl = buy, Shift = sell, +Alt = at market");
         M.put("Aspecto", "Appearance");
         M.put("Etiquetas: distancia al borde derecho (px)", "Labels: distance to the right edge (px)");

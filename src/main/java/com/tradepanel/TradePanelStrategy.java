@@ -89,12 +89,13 @@ import javafx.scene.input.MouseEvent;
 public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
     /** Versión del Trade Panel (se muestra en los ajustes). Al publicar una versión nueva, subirla aquí. */
-    static final String VERSION = "1.0.9";
+    static final String VERSION = "1.0.13";
 
     private static final String BE_OFFSET     = "beOffset";
     private static final String RISK_EXACT    = "riskExact";
     private static final String STPLMT_OFFSET = "stpLmtOffset";
     private static final String MAX_PER_SEC   = "maxPerSec";
+    private static final String MAX_QTY       = "maxQty";
     private static final String ENTRY_GTC     = "entryGtc";
     private static final String MOD_CLICK     = "modClick";
     private static final String LABEL_OFFSET  = "labelOffset";
@@ -109,6 +110,10 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
     private static final String EXIT_R        = "exitShowR";
 
     private TradeEngine engine = new TradeEngine();
+    /** Quitada del gráfico: un redibujado que llegue tarde no la puede volver a conectar. */
+    private volatile boolean gone;
+    /** Motor del que son las líneas dibujadas ahora: un clic en ellas solo vale para él. */
+    private volatile TradeEngine drawn;
     private volatile DrawContext lastDraw;
     private volatile long noticeRedrawAt;      // redibujado ya programado para quitar el error del gráfico
 
@@ -178,6 +183,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
         SettingGroup g2 = new SettingGroup(T.t("Protecciones"));
         g2.addRow(new IntegerDescriptor(MAX_PER_SEC, T.t("Máx. órdenes de entrada por segundo"), 5, 1, 50, 1));
+        g2.addRow(new IntegerDescriptor(MAX_QTY, T.t("Máx. contratos de la cuenta en este activo: posición + entradas pendientes de un lado (0 = sin límite)"), 0, 0, 100000, 1));
         g2.addRow(new BooleanDescriptor(MOD_CLICK, T.t("Clic directo en el gráfico: Ctrl = comprar, Shift = vender, +Alt = a mercado"), false));
         tab.addGroup(g2);
 
@@ -226,6 +232,8 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         e.optRiskExact = getSettings().getBoolean(RISK_EXACT, true);
         e.optStpLmtOffset = getSettings().getInteger(STPLMT_OFFSET, 2);
         e.optMaxPerSec = getSettings().getInteger(MAX_PER_SEC, 5);
+        try { e.optAcctMode = getSettings().isUseAccountPosition(); } catch (RuntimeException ignore) { }
+        e.optMaxQty = getSettings().getInteger(MAX_QTY, 0);
         e.optEntryGtc = getSettings().getBoolean(ENTRY_GTC, false);
         e.optModClick = getSettings().getBoolean(MOD_CLICK, false);
         e.optPosR = getSettings().getBoolean(POS_R, false);
@@ -252,10 +260,12 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
     @Override
     public void onActivate(OrderContext c) {
+        gone = false;
         // al desactivar (o cambiar de cuenta) MotiveWave cancela las órdenes de la estrategia, también el SL/TP de
         // la posición: para no dejarla sin protección, decide su opción "Close on Deactivate" (con su confirmación)
         Set<String> ks = union(keys(c == null ? null : c.getInstrument()), chartKeys);
-        TradeEngine s = find(ks);
+        TradeEngine s = sameAccountEngine(c);       // otro gráfico que ya opere esta cuenta, sea la primera del activo o no
+        if (s == null) s = find(ks);
         boolean mirror = s != null && s != engine && s.sameAccount(c);   // con otra cuenta, este gráfico opera por su cuenta
         boolean otherAccount = s != null && s != engine && !mirror;
         trace("Activate · gráfico " + chartKeys + " · órdenes " + keys(c == null ? null : c.getInstrument())
@@ -280,13 +290,24 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         activeChartKeys = chartKeys;
         register(ks, e);
         if (otherAccount)
-            e.notice(T.t("Este gráfico opera la cuenta ") + s.accountNameOf(c) + T.t(" por separado: el otro gráfico de este activo opera ") + s.accountName()
-                + T.t(". Para verlo como espejo, no lo actives (o actívalo con la misma cuenta)."));
+            // solo al log: en el gráfico salía en rojo como un error, y la cuenta ya se ve junto al botón DEEPCHARTS
+            log(T.t("Cuenta ") + s.accountNameOf(c) + T.t(" añadida a este activo (ya estaba ") + s.accountName()
+                + T.t("). Elige la cuenta en el campo Cuenta del panel: todos los gráficos del activo operan la elegida. No cierres esta pestaña: MotiveWave cancelaría las órdenes de esa cuenta."));
         listenTicks(c, e);
         PanelWindow.watchEsc(e);
         LIVE.add(this);
+        chosen(e);                              // ya, sin esperar a la ventana: si no, por un instante mandaba la cuenta anterior
         PanelWindow.show(e, getSettings().getBoolean(ON_TOP, false));
         connectMirrors(ks);
+    }
+
+    /** Motor activo de otro gráfico que opera este mismo activo con esta misma cuenta, o null. */
+    private TradeEngine sameAccountEngine(OrderContext c) {
+        Instrument in = c == null ? null : c.getInstrument();
+        if (in == null) return null;
+        String sym = String.valueOf(in.getSymbol());
+        for (TradeEngine o : activeEngines()) if (o != engine && o.symbol().equals(sym) && o.sameAccount(c)) return o;
+        return null;
     }
 
     /**
@@ -322,6 +343,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
     @Override
     public void destroy() {
+        gone = true;
         stopTicks();
         LIVE.remove(this);
         ALL.remove(this);
@@ -330,6 +352,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         if (e.ownedBy(this)) {
             trace("Quitado · gráfico " + chartKeys);
             unregister(e);
+            CHOSEN.values().removeIf(x -> x == e);
             e.unbind(this);
             PanelWindow.unwatchEsc(e);
             handOver(e);
@@ -375,7 +398,14 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
             + " · motores registrados " + ENGINES.keySet()); } catch (Throwable ignore) { }
     }
 
-    private static void unregister(TradeEngine e) { ENGINES.entrySet().removeIf(en -> en.getValue() == e); }
+    private static void unregister(TradeEngine e) {
+        ENGINES.entrySet().removeIf(en -> en.getValue() == e);
+        // sus símbolos pasan a la otra cuenta que siga activa en el activo: si no, los gráficos sin activar se quedaban sin motor
+        for (TradePanelStrategy s : LIVE) {
+            TradeEngine o = s.engine;
+            if (o != e && o.isActive() && o.ownedBy(s)) register(union(keys(o.instrument()), s.activeChartKeys), o);
+        }
+    }
 
     /**
      * El gráfico donde se activó ha cambiado de activo sin reactivar la estrategia: esta sigue operando el
@@ -417,15 +447,63 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
      */
     private TradeEngine eng() {
         TradeEngine e = engine;
-        if (e.isActive() && e.ownedBy(this)) return e;
-        TradeEngine s = find(chartKeys);
-        if (s != null && s != e) { attach(s); return s; }
-        if (!ENGINES.isEmpty()) trace("gráfico " + chartKeys + ": sin motor para estos símbolos");
-        return e;
+        if (gone) return e;
+        boolean own = e.isActive() && e.ownedBy(this);
+        TradeEngine base = own ? e : find(chartKeys);
+        // con varias cuentas en el activo, el gráfico muestra y opera la que se eligió en el panel
+        TradeEngine s = pick(base, TradeEngine::symbol, TradeEngine::isActive, CHOSEN);
+        if (s == null) {
+            if (!ENGINES.isEmpty()) trace("gráfico " + chartKeys + ": sin motor para estos símbolos");
+            return e;
+        }
+        if (s == e && own) { if (viewing != null) detach(); return e; }
+        attach(s);
+        return s;
+    }
+
+    /** Cuenta elegida en el panel para cada activo (símbolo de las órdenes -> motor). */
+    private static final Map<String, TradeEngine> CHOSEN = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Motor que usa un gráfico: el elegido en el panel para ese activo si sigue activo; si no, el suyo (o el
+     * del gráfico que opera el activo).
+     */
+    static <E> E pick(E base, java.util.function.Function<E, String> symbol, java.util.function.Predicate<E> active,
+                      Map<String, E> chosen) {
+        if (base == null) return null;
+        E c = chosen.get(symbol.apply(base));
+        return c != null && active.test(c) ? c : base;
+    }
+
+    /**
+     * El panel ha pasado a ese motor (desplegable, campo Cuenta, Activate o clic en otro activo): todos los
+     * gráficos de su activo pasan a mostrar y operar esa cuenta. Las demás cuentas siguen gestionando sus
+     * órdenes por detrás, desde la pestaña donde se activaron.
+     */
+    static void chosen(TradeEngine e) {
+        if (e == null || !e.isActive()) return;
+        TradeEngine was = CHOSEN.put(e.symbol(), e);
+        if (was == e) return;
+        // lo que estuviera armado en la otra cuenta se suelta: oculto, colocaría una orden al volver a ella
+        for (TradeEngine o : activeEngines()) if (o != e && o.symbol().equals(e.symbol()) && o.isArmed()) o.disarm();
+        List<TradePanelStrategy> all;
+        synchronized (ALL) { all = new ArrayList<>(ALL); }
+        // fuera del hilo de JavaFX (lo llama el panel): cada gráfico rehace sus líneas con la cuenta elegida
+        TIMER.execute(() -> { for (TradePanelStrategy s : all) { try { s.redraw(); } catch (RuntimeException ignore) { } } });
+    }
+
+    /** Cuenta elegida en el panel para cada activo (solo lectura). */
+    static Map<String, TradeEngine> chosenMap() { return java.util.Collections.unmodifiableMap(CHOSEN); }
+
+    /** Cuentas activadas en el activo de ese motor (para saber si hay que decir en el gráfico cuál se ve). */
+    private static int accountsOn(TradeEngine e) {
+        int n = 0;
+        for (TradeEngine o : activeEngines()) if (o.symbol().equals(e.symbol())) n++;
+        return n;
     }
 
     private void attach(TradeEngine s) {
-        if (viewing == s) return;
+        if (gone || viewing == s) return;
         trace("gráfico " + chartKeys + ": espejo conectado al motor que opera el activo");
         TradeEngine old = viewing;
         if (old != null) old.removeViewer(this);
@@ -509,6 +587,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
     @Override
     public void redraw() {
+        if (gone) return;
         try { rebuildFigures(); notifyRedraw(); }
         catch (RuntimeException e) { debug("[TradePanel] redraw: " + e); }
     }
@@ -592,6 +671,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
 
     @Override
     protected void calculateValues(DataContext dc) {
+        gone = false;                       // MotiveWave lo vuelve a calcular: está en un gráfico
         try {
             Set<String> ks = keys(dc.getInstrument());
             if (!ks.isEmpty()) {
@@ -629,6 +709,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         ownState();
         TradeEngine e = eng();
         boolean mine = e.isActive();
+        drawn = e;
         List<LineModel> ls = mine ? e.lines() : List.of();
         int off = getSettings() != null ? getSettings().getInteger(LABEL_OFFSET, 400) : 400;
         beginFigureUpdate();
@@ -691,7 +772,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         TradeEngine e = eng();
         if (hud.onBanner(p) && e.isArmed()) { e.disarm(); return false; }    // clic en el aviso naranja = cancelar
         if (hud.onNotice(p)) { e.dismissNotice(); redraw(); return false; }   // clic en el error = cerrarlo
-        for (LineFigure f : figures()) {
+        for (LineFigure f : drawn == e ? figures() : List.<LineFigure>of()) {     // líneas de otra cuenta aún sin redibujar: nada
             String n = f.badgeHit(p);                        // número de un grupo: elegir qué salida separa el botón #N
             if (n != null) { e.selectSplit(f.id(), n); return false; }
             String b = f.hit(p);
@@ -821,7 +902,7 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
         }
         if (e.isActive()) {
             DrawContext d = dc != null ? dc : lastDraw;
-            LineFigure f = d != null && loc != null ? figureAt(loc, d) : null;
+            LineFigure f = d != null && loc != null && drawn == e ? figureAt(loc, d) : null;
             LineModel m = f != null ? f.model() : null;
             if (m != null && m.kind != LineModel.Kind.PREVIEW && m.kind != LineModel.Kind.TRIGGER) {
                 final String id = m.id;
@@ -1018,7 +1099,21 @@ public class TradePanelStrategy extends Study implements TradeEngine.Host {
                 FontMetrics fm = g.getFontMetrics();
                 g.setColor(new Color(0x1B1B1F));
                 g.fillRoundRect(r.x, r.y, r.width, r.height, 6, 6);
-                g.setColor(!on ? new Color(0x55555E) : e != engine ? new Color(0x3D8BFD) : new Color(0x2EA043));   // verde: opera aquí · azul: espejo de otro gráfico · gris: sin conectar
+                boolean activatedHere = engine.isActive() && engine.ownedBy(TradePanelStrategy.this);
+                if (on && accountsOn(e) > 1) {
+                    // varias cuentas en este activo: a la izquierda del botón, la que muestra y opera este gráfico
+                    String acc = e.snapshot().account;
+                    if (acc != null && !acc.isBlank()) {
+                        g.setFont(LineFigure.FONT.deriveFont(Font.BOLD, 10f));
+                        FontMetrics am = g.getFontMetrics();
+                        int aw = am.stringWidth(acc) + 12;
+                        g.setColor(new Color(0x1B1B1F));
+                        g.fillRoundRect(r.x - aw - 4, r.y, aw, r.height, 6, 6);
+                        g.setColor(new Color(0xE0E0E6));
+                        g.drawString(acc, r.x - aw - 4 + 6, r.y + (r.height + am.getAscent() - am.getDescent()) / 2);
+                    }
+                }
+                g.setColor(!on ? new Color(0x55555E) : !activatedHere ? new Color(0x3D8BFD) : new Color(0x2EA043));   // verde: activado aquí · azul: espejo de otro gráfico · gris: sin conectar
                 g.setStroke(new BasicStroke(1.2f));
                 g.drawRoundRect(r.x, r.y, r.width, r.height, 6, 6);
                 g.fillOval(r.x + 6, r.y + 6, 6, 6);
